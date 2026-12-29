@@ -1,67 +1,67 @@
 # Cutboard — AI-First Roadmap
 
-## Видение
+## Vision
 
-Cutboard — нативный канвасный видеоредактор для macOS, спроектированный по принципу **AI-first + human-in-the-loop**:
-- **Внешний ИИ-агент** (через встроенный MCP-сервер) берёт на себя разбор исходников, отбраковку, сборку вариантов таймлайна и самопроверку.
-- **Человек** на бесконечном канвасе сразу видит и результат, и «кухню» агента (исходники, запасные дубли, группы, альтернативные сборки) и может быстро внести точечные правки руками.
+Cutboard is a native macOS spatial canvas video editor built on an **AI-first + human-in-the-loop** philosophy:
+- **An external AI agent** (via the built-in MCP server) handles footage organization, culling, assembling timeline variants, and self-verification.
+- **A human editor** on the infinite canvas immediately sees both the result and the agent's workspace (raw sources, alternate takes, groups, alternative cuts) and can quickly make surgical adjustments by hand.
 
-### Ключевой архитектурный принцип
-Канвас и визуальная модель Cutboard остаются основой — это главное преимущество для совместной работы с ИИ. При этом **пиксельная геометрия (`x = 16 * sec`, стыковка вплотную, разная высота клипов со звуком и без) прячется от ИИ за высокоуровневыми MCP-командами**: агент оперирует таймлайнами, слоями и таймкодами, а Cutboard сам вычисляет точные координаты и гарантирует валидные стыки.
+### Key Architectural Principle
+The spatial canvas remains the core foundation — it is Cutboard's biggest advantage for human-AI collaboration. At the same time, **pixel geometry (`1 sec = 16 world units`, tight-edge snapping, audio-dependent clip heights) is hidden from the AI behind high-level MCP commands**: the agent operates in timelines, layers, and timecodes, while Cutboard computes exact coordinates and guarantees valid cuts and attachments.
 
-## Что уже есть (база)
-- Нативный канвас с сеткой времени, слоями, группами, аудиодорожками, блоками `Timeline` и экспортом в MP4.
-- Импорт FCPXML и сохранение проектов `.cutboard` (JSON, включая сохранённые субтитры).
-- Встроенный MCP-сервер (`Cutboard --mcp` через Unix-сокет) с базовыми операциями управления канвасом.
-- Нативные «глаза» (`render_contact_sheet` через AVFoundation) и «уши» (`transcribe_clip` через WhisperKit CoreML).
-
----
-
-## Фаза 1 — Надёжный неразрушающий монтаж и абстракция от геометрии
-*Цель: агент перестаёт считать координаты вручную, не портит исходники и собирает таймлайны в 2–3 вызова без «отвалившихся» стыков.*
-
-- **Неразрушающие субклипы (`create_subclip` / `clone_clip`):** взять фрагмент `[start, end]` из исходного клипа и разместить копию на таймлайне или в зоне канваса, оставив оригинал нетронутым.
-- **Декларативная сборка таймлайна (`assemble_timeline`):** передать список сегментов `[{source_id/path, start, end, layer, audio_only?}]` — Cutboard сам точно выравнивает клипы по кадрам, учитывает высоту видео/аудио и гарантирует прикрепление к блоку `Timeline`.
-- **Позиционирование по смыслу, а не по пикселям:** размещение относительно другого клипа или таймлайна («на таймлайн T, слой +1, в момент 0:12», «после клипа X»).
-- **Ripple-операции (`ripple_delete`, `close_gaps`):** удаление фрагмента или паузы с автоматическим сдвигом хвоста цепочки.
-- **Транзакционный Undo (`batch` / `begin_transaction` + `commit_transaction`):** вся серия правок ИИ сворачивается в один шаг `⌘Z` («Отменить: AI-сборка»), чтобы человек мог в один клик откатить неудачный проход агента.
-- **Управление проектом через MCP (`save_project`, `open_project`):** сохранение чекпоинтов перед крупными изменениями.
+## Current Baseline
+- Native spatial canvas with time grid, layers, groups, linked/detached audio tracks, `Timeline` blocks, and native MP4 (H.264/AAC) export.
+- FCPXML import and `.cutboard` JSON project persistence (including stored transcripts/subtitles).
+- Built-in MCP server (`Cutboard --mcp` over Unix socket) with core canvas manipulation tools.
+- Native vision (`render_contact_sheet` via AVFoundation) and speech-to-text (`transcribe_clip` via WhisperKit CoreML).
 
 ---
 
-## Фаза 2 — Точное зрение, слух и индекс материала
-*Цель: ИИ режет точно по словам, паузам и смене планов, а не «примерно» по равномерной сетке кадров.*
+## Phase 1 — Reliable Non-Destructive Editing & Geometry Abstraction
+*Goal: the agent stops doing manual coordinate math, never corrupts raw sources, and assembles timelines in 2–3 calls without broken attachments.*
 
-- **Зум-зрение в `render_contact_sheet`:** открыть в MCP-схеме `start` и `duration` (уже поддержаны в `ContactSheetRenderer`) и добавить параметр `timestamps: [Double]` — сначала обзор всего клипа, затем «приближение» конкретных 2–3 секунд вокруг точки реза с точностью до кадра.
-- **Word-level таймкоды и работа с кэшем транскриптов (`get_transcript`, `search_transcript`):** сохранять таймкоды отдельных слов в проекте и позволить агенту читать и искать реплики по всем клипам на канвасе без повторного запуска Whisper.
-- **Нативный анализ аудио (`analyze_audio`):** детекция тишины и пауз (интервалы речи/тишины и уровни dB) через AVFoundation / Accelerate; опционально — пики и биты для музыкальных треков.
-- **Детектор смен сцен и брака (`detect_scenes`):** быстрый нативный поиск склеек/смены планов и базовая фильтрация технического брака (чёрные кадры, сильный смаз/тряска).
-
----
-
-## Фаза 3 — Петля самопроверки ИИ (QA до сдачи человеку)
-*Цель: агент сам находит и исправляет технические ошибки сборки перед тем, как показать результат человеку.*
-
-- **Диагностика таймлайна (`validate_timeline`):** автоматическая проверка на случайные зазоры в 1–2 кадра, «огрызки» короче 0.3 с, нежелательные перекрытия и обрывы речи по транскрипту.
-- **Зрение по собранному таймлайну (`render_timeline_sheet`):** контакт-лист итогового `Timeline` с учётом всех слоёв и перекрытий, а не только отдельных исходных файлов.
-- **Инспекция стыков (`inspect_cuts`):** контакт-лист пар кадров `кадр до склейки | кадр после склейки` для каждого шва на таймлайне — быстрая проверка jump-cut’ов и визуальных провалов на стыках.
+- **Non-destructive subclips (`create_subclip` / `clone_clip`):** extract a `[start, end]` range from a source clip and place a copy onto a timeline or canvas region while leaving the original clip untouched.
+- **Declarative timeline assembly (`assemble_timeline`):** pass an array of segments `[{source_id/path, start, end, layer, audio_only?}]` — Cutboard aligns clips frame-accurately, accounts for video/audio clip heights, and guarantees attachment to the `Timeline` block.
+- **Semantic placement instead of pixel math:** place clips relative to other clips or timelines (e.g., "on timeline T, layer +1, at 0:12", "after clip X").
+- **Ripple operations (`ripple_delete`, `close_gaps`):** delete a clip or pause while automatically shifting the rest of the chain left.
+- **Transactional Undo (`batch` / `begin_transaction` + `commit_transaction`):** collapse an entire AI editing pass into a single `⌘Z` step ("Undo: AI Assembly") so the human can revert an unsatisfactory pass in one shortcut.
+- **Project persistence via MCP (`save_project`, `open_project`):** let the agent save checkpoints before major structural changes.
 
 ---
 
-## Фаза 4 — Пространственный диалог ИИ ↔ Человек (Human-in-the-loop)
-*Цель: сделать решения агента прозрачными на канвасе и максимально ускорить ручное ревью и правки.*
+## Phase 2 — Precision Vision, Hearing & Media Indexing
+*Goal: the AI cuts accurately on words, pauses, and shot changes rather than guessing from a uniform frame grid.*
 
-- **Маркеры и заметки на канвасе/клипах:** агент может подписывать зоны и группы («Лучшие дубли», «Отбраковка», «B-roll») и ставить цветные маркеры на таймкодах клипов («оговорка», «сильная реплика», «альтернативный дубль выше»).
-- **Управление оформлением и камерой через MCP:** `set_group_color`, `focus_items` (подвести камеру к тому, что агент только что собрал).
-- **Контекст выделения (`get_selection_context`):** человек выделяет проблемный фрагмент или ставит плейхед и просит внешнего агента поправить только это место — агент сразу получает выделенные клипы, их соседей и транскрипт вокруг.
-- **Прозрачность правок агента в UI:** ненавязчивый индикатор активности MCP-агента и временная подсветка клипов, которые были созданы или изменены в последнем проходе ИИ.
-- **Опциональная панель транскрипта таймлайна:** текстовый вид собранной дорожки рядом с канвасом, чтобы человек мог быстро прочитать и проверить смысловую логику разговорного монтажа, не прокликивая десятки плиток.
+- **Zoomable vision in `render_contact_sheet`:** expose `start` and `duration` in the MCP schema (already supported in `ContactSheetRenderer`) and add `timestamps: [Double]` — overview the whole clip first, then zoom into a 2–3 second window around a cut point with frame accuracy.
+- **Word-level timestamps & transcript cache access (`get_transcript`, `search_transcript`):** persist word-level timestamps in the project and let agents read and search transcripts across all canvas clips without re-running Whisper.
+- **Native audio analysis (`analyze_audio`):** silence/pause detection (speech vs. silence intervals and dB levels) using AVFoundation / Accelerate; optionally beat/peak detection for music tracks.
+- **Scene change & defect detection (`detect_scenes`):** fast native shot-boundary detection and basic technical quality filtering (black frames, heavy blur/shake).
 
 ---
 
-## Фаза 5 — Гигиена монтажа, переносимость и «умный MCP»
-*Цель: комфортный отсмотр результата и бесшовная интеграция с внешними агентами и профессиональными NLE.*
+## Phase 3 — AI Self-Review Loop (Pre-Handoff QA)
+*Goal: the agent catches and fixes technical assembly mistakes before handing the canvas to the human.*
 
-- **Экспорт в FCPXML** (в пару к существующему `FCPXMLImporter`): передача собранного ИИ и допиленного человеком таймлайна в DaVinci Resolve / Final Cut Pro для финального цвета и звука.
-- **Гигиена звука на стыках:** громкость клипа (gain) и короткие audio crossfade (2–4 кадра) на склейках, чтобы при отсмотре человеком не было щелчков.
-- **MCP Prompts & Resources + Agent Skill:** встроенные в MCP-сервер рецепты (`prompts/list` — разбор сырых дублей, вырезка пауз, сборка A-roll + B-roll) и краткая спецификация правил работы с канвасом, чтобы любой внешний агент (Claude, Antigravity, Codex, Cursor) сразу работал с Cutboard грамотно.
+- **Timeline diagnostics (`validate_timeline`):** automated checks for accidental 1–2 frame gaps, tiny leftover slivers (< 0.3s), unintended overlaps, and mid-word speech cuts based on transcripts.
+- **Assembled timeline vision (`render_timeline_sheet`):** render a contact sheet of the *composed `Timeline`* (respecting all stacked layers), not just individual source files.
+- **Cut inspection (`inspect_cuts`):** render a contact sheet of frame pairs (`last frame before cut | first frame after cut`) for every edit point on a timeline — fast verification of jump cuts and visual glitches.
+
+---
+
+## Phase 4 — Spatial AI ↔ Human Dialogue (Human-in-the-Loop UX)
+*Goal: make the agent's decisions transparent on the canvas and make manual review and surgical tweaks effortless.*
+
+- **Canvas & clip markers/notes:** let the agent label zones and groups ("Best Takes", "Rejects", "B-roll") and attach color-coded markers to clip timecodes ("stumble", "strong quote", "alternate take above").
+- **Visual organization & camera control via MCP:** `set_group_color`, `focus_items` (smoothly frame what the agent just built).
+- **Selection-aware context (`get_selection_context`):** the human selects a rough section or places the playhead and asks the external agent to rework just that segment — the agent immediately receives the selected clips, neighbors, and surrounding transcript.
+- **Agent activity visibility in UI:** subtle indicator when an external MCP client is modifying the canvas, plus temporary highlighting of clips created or touched in the latest AI pass.
+- **Optional timeline transcript panel:** a text view of the assembled timeline next to the canvas so humans can quickly read and verify spoken narrative flow without clicking through dozens of tiles.
+
+---
+
+## Phase 5 — Editing Hygiene, Portability & Smart MCP
+*Goal: smooth playback review and seamless interoperability with external agents and pro NLEs.*
+
+- **FCPXML export** (pairing with the existing `FCPXMLImporter`): hand off an AI-assembled, human-refined timeline directly into DaVinci Resolve or Final Cut Pro for final color grading and sound mixing.
+- **Audio cut hygiene:** per-clip gain (volume) and short audio crossfades (2–4 frames) at cuts to eliminate clicks/pops during review.
+- **MCP Prompts & Resources + Agent Skill:** expose built-in editing recipes (`prompts/list` — e.g., organize raw takes, strip silences, assemble A-roll + B-roll) and canvas conventions directly from the MCP server so any external agent (Claude, Antigravity, Cursor, Codex) works effectively out of the box.

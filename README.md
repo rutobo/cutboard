@@ -68,7 +68,7 @@ swift run Cutboard /path/to/video.mp4
 
 - [ROADMAP.md](ROADMAP.md) — AI-first development roadmap (high-level non-destructive editing, audio/scene analysis, AI self-review QA, FCPXML export).
 - [AGENTS.md](AGENTS.md) — Product philosophy and agent operating rules.
-- [help.md](help.md) — Detailed user guide and keyboard shortcuts (in Russian).
+- [help.md](help.md) — Detailed user guide and keyboard shortcuts.
 
 ## License
 

@@ -1,209 +1,198 @@
-# Cutboard — как пользоваться
+# Cutboard — User Guide
 
-Cutboard — видеоредактор-канвас: клипы лежат на бесконечном поле, как фреймы в Figma, а сетка точек служит шкалой времени.
+Cutboard is a spatial canvas video editor: clips live on an infinite board like frames in Figma, and the background dot grid serves as a timeline.
 
-## Запуск
+## Running Cutboard
 
 ```bash
 ./scripts/bundle.sh && open build/Cutboard.app
 ```
 
-Для разработки: `swift run Cutboard путь/к/видео.mp4` или открыть `Package.swift` в Xcode.
+For development: `swift run Cutboard /path/to/video.mp4` or open `Package.swift` in Xcode.
 
-## Канвас и шкала времени
+## Canvas & Timeline Grid
 
-- **Точки на фоне — это секунды.** Расстояние между соседними точками всегда равно одной секунде видео. При сильном отдалении точки гаснут.
-- **Ширина клипа равна его длительности**: 17-секундный клип занимает 17 промежутков между точками.
-- **Высоту клипа** можно менять за верхний или нижний край. Чем ниже клип, тем плотнее лента кадров.
+- **Background dots represent seconds.** The distance between adjacent dots is always equal to one second of video. Dots fade out when zoomed far out.
+- **Clip width equals its duration:** a 17-second clip spans 17 grid intervals.
+- **Clip height** can be adjusted by dragging its top or bottom edge. Shorter clips show a denser filmstrip.
 
-### Навигация
+### Navigation
 
-| Действие | Как |
+| Action | How |
 |---|---|
-| Двигать канвас | два пальца на трекпаде · пробел + перетаскивание · средняя кнопка мыши |
-| Зум к курсору | пинч на трекпаде · ⌘/Ctrl + скролл |
-| Увеличить / уменьшить | ⌘= / ⌘− или просто + / − |
-| Масштаб 100% | ⌘0 или Shift+0 |
-| Показать всё | ⌘1 или Shift+1 |
+| Pan canvas | Two-finger drag on trackpad · Space + drag · Middle mouse button |
+| Zoom toward cursor | Pinch on trackpad · `⌘`/Ctrl + scroll |
+| Zoom in / out | `⌘=` / `⌘−` or `+` / `−` |
+| Zoom to 100% | `⌘0` or `Shift+0` |
+| Zoom to fit all | `⌘1` or `Shift+1` |
 
-Текущий масштаб показан в правом нижнем углу.
+The current zoom level is shown in the bottom-right corner.
 
-## Добавление видео и аудио
+## Adding Video & Audio
 
-- Перетащить файлы из Finder на канвас.
-- Скопировать файл в Finder и вставить: ⌘V.
-- Меню «Файл → Импортировать видео или аудио…» (⌘I).
-- **Аудиофайлы** (mp3, wav, m4a, aiff и другие, которые понимает macOS) добавляются так же и сразу становятся зелёными аудиоклипами с волной: ширина — по длительности, работают подрезка, razor cut, слои, воспроизведение и экспорт. Аудиоклип можно объединить с видео без звука («Объединить видео и аудио»), например чтобы подложить музыку.
+- Drag and drop files from Finder onto the canvas.
+- Copy files in Finder and paste with `⌘V`.
+- Menu: **File → Import Video or Audio…** (`⌘I`).
+- **Audio files** (mp3, wav, m4a, aiff, and other macOS-supported formats) are imported the same way and appear as green audio clips with waveforms: width matches duration, and trimming, razor cut, layers, playback, and export all work. You can merge an audio clip with a muted video clip ("Merge Video and Audio"), e.g., to add music.
 
-Несколько файлов встают дорожками друг под другом. Если бросить файл рядом с концом клипа на его дорожке, новый клип встанет сразу после него.
+Multiple imported files stack as tracks one below another. Dropping a file near the end of an existing clip on its track places the new clip immediately after it.
 
-## Клип
+## Clips
 
-Все объекты (клипы, блок Timeline, рамки выделения, плашки групп и шкал) имеют одинаковое скругление углов. Оно фиксированное: при зуме остаётся тем же на экране.
+All objects (clips, `Timeline` blocks, selection frames, group headers, and rulers) share the same fixed screen-space corner radius regardless of zoom level.
 
-- **Лента кадров**: каждая плитка показывает кадр на своей секунде. Кадры грузятся только для видимой части.
-- **Подпись** под клипом: имя файла и длительность. По умолчанию имена **скрыты**; включить: шестерёнка → снять галочку «Скрыть названия клипов».
-- **Мини-шкала** в тёмной плашке над клипом (у клипа в группе — над заголовком группы) появляется только при наведении на клип и во время воспроизведения (у всей играющей цепочки), а также пока клип двигают или тянут за край. Секунды, при приближении — деления по кадрам, ещё ближе — номера кадров.
+- **Filmstrip:** each tile displays the frame at its corresponding second. Frames are decoded only for the visible viewport.
+- **Caption** below the clip: filename and duration. Filenames are **hidden by default**; to show them, open Settings (gear icon) and uncheck "Hide clip names".
+- **Mini-ruler** in a dark bar above the clip (or above the group header for grouped clips) appears on hover, during playback (across the entire playing chain), and while dragging or trimming. Shows seconds, frame ticks when zoomed in, and frame numbers when zoomed in further.
 
-### Выделение и перемещение
+### Selection & Moving
 
-- Клик — выделить, Shift+клик — добавить к выделению.
-- Рамка по пустому месту выделяет все клипы, которых она касается (с Shift — добавляет).
-- Перетаскивание двигает выделенное. Положение прилипает к точкам сетки.
-- **Магнит к соседям** работает по обеим осям одновременно:
-  - по горизонтали: начало клипа прилипает к концу другого, конец — к началу; начала и концы выравниваются с клипом выше или ниже;
-  - по вертикали: клип ложится вплотную под или над другим клипом (слои) либо выравнивается по верху соседа на дорожке.
-  Так клип может одновременно встать встык к соседу слева и лечь вплотную под клип сверху. Розовые линии показывают каждый сработавший магнит: вертикальная — по горизонтали, горизонтальная — по вертикали.
-- С зажатым ⌘ магниты отключены, клип встаёт по кадрам проекта.
-- Esc — снять выделение. Backspace — удалить.
+- Click to select, `Shift`+click to add to selection.
+- Marquee drag on empty canvas selects all intersecting clips (hold `Shift` to add).
+- Dragging moves selected items with snap-to-grid alignment.
+- **Magnetic snapping to neighbors** works on both axes simultaneously:
+  - Horizontally: a clip's start snaps to another clip's end, end snaps to start; starts and ends align with clips above or below.
+  - Vertically: a clip snaps flush above or below another clip (layers) or aligns with the top edge of a neighbor on the same track.
+  A clip can simultaneously snap end-to-end with a neighbor on the left and flush under a clip above. Pink guide lines indicate each active snap (vertical for horizontal snap, horizontal for vertical snap).
+- Hold `⌘` to disable magnets and snap freely to project frames.
+- `Esc` clears selection. `Backspace` deletes selected items.
 
-### Подрезка за края (trim)
+### Trimming
 
-- **Левый или правый край** клипа (курсор ↔) укорачивает или удлиняет клип, как в классических монтажках.
-- Левый край меняет начало клипа (in-point), правый — конец (out-point). Противоположный край остаётся на месте.
-- Край двигается по кадрам проекта. Удлинить можно только до границ исходного файла.
-- Край не заходит на соседний клип той же дорожки и прилипает к его краю.
-- **Пока тянете край**, превью (или мини-плеер над курсором, если превью закрыто) показывает кадр на этом краю: новый первый кадр для левого края, новый последний — для правого. В подписи — таймкод этого кадра в исходном файле и новая длительность клипа: «Начало 0:03:12 · длит. 0:07:00».
+- Drag the **left or right edge** of a clip (`↔` cursor) to shorten or extend it like in classic NLEs.
+- The left edge adjusts the in-point (`sourceStart`); the right edge adjusts the out-point. The opposite edge stays fixed.
+- Edges step by project frames and cannot extend beyond the source file boundaries.
+- Edges stop at and snap to adjacent clips on the same track.
+- **While trimming**, the preview window (or mini-player above the cursor if preview is closed) shows the live edge frame — the new first frame for the left edge, or new last frame for the right edge — along with the source timecode and updated duration.
 
-### Высота
+### Height
 
-Верхний или нижний край клипа (курсор ↕) меняет высоту. Она прилипает к точкам сетки, с ⌘ — свободно.
+Drag the top or bottom edge (`↕` cursor) to resize clip height. Snaps to the dot grid; hold `⌘` for free resizing.
 
-### Razor cut
+### Razor Cut
 
-**Двойной клик** по клипу режет его на два куска по кадру под курсором. Оба куска ссылаются на тот же файл, ничего не копируется. Внутри закрытой группы резать нельзя (см. «Группы»).
+**Double-click** a clip to split it into two pieces at the frame under the cursor. Both pieces reference the same source file without copying media. Splitting is disabled inside a closed group (see "Groups").
 
-## Просмотр
+## Preview & Playback
 
-### Наведение
+### Hover Scrubbing
 
-- Над клипом тонкая жёлтая линия показывает кадр под курсором. Если клип в группе, линия идёт по всей высоте группы: от шкалы (когда она видна) через заголовок до нижнего клипа.
-- Мини-плеер над курсором показывает этот кадр и таймкод `М:СС:КК` (последние цифры — номер кадра).
-- Видео при наведении не играет, показывается только кадр.
+- A thin yellow line over the clip shows the frame under the cursor. Inside a group, the line spans the full height of the group from the ruler through the bottom clip.
+- A mini-player above the cursor displays that frame and timecode `M:SS:FF` (the last two digits are the frame number).
+- Hovering shows a still frame without playing audio/video.
 
-### Жёлтая линия и воспроизведение
+### Playhead & Playback
 
-- **Клик по клипу** ставит плотную жёлтую линию (плейхед). Внутри группы она идёт по всей высоте группы, включая шкалу.
-- **Пробел** запускает воспроизведение с жёлтой линии со звуком — в плавающем превью, если оно открыто, или во встроенном превью над плейхедом. Повторный пробел останавливает.
-- Воспроизведение идёт через всю **цепочку** клипов встык без пауз на стыках и вместе со всеми клипами, стоящими друг над другом (см. «Слои»). Линия переходит с клипа на клип — на тот, чьё видео сейчас в превью.
-- Клик в другом месте во время игры продолжает с нового места.
-- Клик по пустому канвасу убирает линию.
-- Если зажать пробел и тянуть мышью, канвас двигается, а воспроизведение не запускается.
+- **Click a clip** to place the solid yellow playhead line. Inside a group, it spans the full height of the group including the ruler.
+- **Space** starts/stops playback with audio from the playhead — in the floating preview window if open, or in the inline preview above the playhead.
+- Playback runs continuously across an entire **chain** of end-to-end clips without pauses at cuts, including all stacked clips (see "Layers").
+- Clicking elsewhere during playback jumps playback to the new position.
+- Clicking empty canvas removes the playhead.
+- Holding Space and dragging pans the canvas without triggering playback.
 
-### Плавающее превью
+### Floating Preview Window
 
-- Открыть или закрыть: **P**, кнопка «картинка в картинке» в заголовке окна, ⇧⌘P или «Вид → Плавающее превью». По умолчанию закрыто и само не открывается.
-- Окно можно таскать за любое место и растягивать; пропорции всегда совпадают с пропорциями клипа.
-- Пока превью открыто, мини-плеер над курсором скрыт.
-- Положение и размер окна запоминаются.
+- Toggle open/close: **`P`**, the Picture-in-Picture button in the title bar, `⇧⌘P`, or **View → Floating Preview**. Closed by default and never opens automatically.
+- Drag from anywhere to move, resize freely — aspect ratio always matches the active clip.
+- While open, the hover mini-player is hidden.
+- Window position and size are remembered.
 
-## Цепочки клипов
+## Clip Chains
 
-Клипы, стоящие встык на одной дорожке (конец одного = начало другого), образуют цепочку:
+Clips placed end-to-end on the same track form a chain:
+- Shared continuous time ruler across all clips.
+- Preview timecode counts from the start of the chain.
+- Playback flows seamlessly across the entire chain.
 
-- одна общая шкала времени под всеми клипами;
-- таймкод в превью считается от начала цепочки;
-- воспроизведение идёт по всей цепочке.
+## Audio
 
-## Звук
+- **Attached audio appears as a separate block below the video:** a dark-green waveform strip half the height of the video frame separated by a thin gap. Attached and detached audio look identical except for corners: attached video + audio share **4 outer rounded corners**, whereas detached clips each have their own 4 rounded corners.
+- **Detach audio:** right-click a video clip → **Detach Audio** (or **Edit → Detach Audio**). The audio strip becomes an independent green audio clip in place. The video clip becomes muted.
+- Detached audio clips behave like normal canvas items: move, trim, razor-cut, group, or delete them. While placed flush beneath video (or in the same stack/chain), they play and export together; moved away, they do not.
+- **Merge video and audio:** select a muted video clip and an audio clip (`Shift`+click or marquee), then right-click → **Merge Video and Audio** (or **Edit → Merge Video and Audio**). If the audio overlaps the video in time, it stays aligned; otherwise it aligns to the start of the video.
+- Trimming and razor-cutting video with attached audio keeps video and audio in sync.
+- Detaching and merging are undoable with `⌘Z`.
 
-- **Аудиодорожка видна как отдельный блок под картинкой**: тёмно-зелёная полоса с волной громкости, вдвое ниже картинки, через тонкую щель. Привязанный и отделённый звук выглядят одинаково; разница только в углах: пока звук привязан, у картинки и звука **4 общих скруглённых угла** (внешние), у отделённых — у каждого свои 4. Видео со звуком при добавлении на канвас сразу выше на половину, чтобы картинка была обычного размера.
-- **Отделить аудио**: правый клик по видео → «Отделить аудио» (или «Правка → Отделить аудио»). Полоса звука становится отдельным зелёным аудиоклипом на том же месте — раскладка не меняется, меняются только углы. Видео остаётся без звука.
-- Аудиоклип — обычный объект канваса: его можно двигать, подрезать за края, резать двойным кликом, группировать, удалять. Пока он стоит вплотную под видео (или в той же стопке/цепочке), он звучит при воспроизведении и экспорте; отодвинутый — нет.
-- **Объединить**: выделите видео без звука и аудиоклип (Shift+клик или рамкой), правый клик → «Объединить видео и аудио» (или «Правка → Объединить видео и аудио»). Если аудио перекрывает видео по времени, звук остаётся на своём месте; если нет — ставится с начала видео. Аудиоклип исчезает, звук снова на клипе. Так можно подставить к видео звук и от другого клипа.
-- Подрезка и razor cut видео со звуком сохраняют синхрон: звук режется и сдвигается вместе с картинкой.
-- Отделение и объединение отменяются через ⌘Z.
+## Timeline & Export
 
-## Timeline и экспорт
+- **A new canvas starts with one `Timeline` block** positioned slightly left of center so clips can be attached to its right edge.
+- **Rename a block:** double-click it (or right-click → **Rename**), type a new name, and press `Enter` (`Esc` cancels). Renaming is undoable with `⌘Z`, and the title is used as the default export filename.
+- **Press `T` to jump to a Timeline:** smoothly pans the camera to frame the block and its attached track (zoomed no closer than 100%). With multiple `Timeline` blocks, pressing `T` cycles through them in creation order.
+- **Add another `Timeline` block:** `⌘T`, **File → Add Timeline**, or right-click empty canvas → **Add Timeline**.
+- **Attach a track:** drag a clip to the right edge of the block — it snaps flush (pink line). Everything connected to that clip (end-to-end chain to the right plus stacked clips above/below) becomes that timeline's sequence.
+- Moving the `Timeline` block **moves its entire attached sequence with it**. A `Timeline` block cannot be trimmed or split.
+- **Export:** `⌘E`, **File → Export Timeline…**, or right-click the block → **Export…**. Saves an `.mp4` (H.264/AAC) with a progress dialog and Cancel button, then reveals the exported file in Finder.
+- Time `0` of the exported video is the right edge of the `Timeline` block. Stacked clips export just as they preview: top clip visible, all audio tracks mixed. Output resolution matches the first clip (others are letterboxed/pillarboxed to fit); frame rate comes from project settings.
+- **Clicking a `Timeline` block** places the playhead at time `0` of its track (and updates the floating preview if open).
+- **Play timeline from start:** select the `Timeline` block and press `Space`.
+- **Automatic height & persistent ruler:** the block automatically stretches vertically to cover all attached layers and its top ruler. The timeline ruler stays visible from time `0` to the end of the sequence even when zoomed far out.
 
-- **На новом канвасе уже стоит один блок Timeline** — слева от центра, так что видео удобно прикрепить к нему справа.
-- **Переименовать блок**: двойной клик по нему (или правый клик → «Переименовать»), ввести название, Enter. Esc — отмена. Переименование отменяется через ⌘Z, а название подставляется в имя файла при экспорте.
-- **T — вернуться к таймлайну**, если потерялись на канвасе: камера плавно перелетает к блоку и показывает его вместе с дорожкой (не ближе 100%). Если блоков несколько, каждое нажатие T переходит к следующему в порядке их создания, по кругу.
-- **Добавить ещё блок Timeline**: ⌘T, «Файл → Добавить timeline» или правый клик по пустому месту → «Добавить timeline». Это чёрный прямоугольник высотой с кадр (как обычный клип) с надписью «Timeline».
-- **Прикрепить дорожку**: тяните клип к правой стороне блока — он прилипает вплотную (розовая линия). Всё, что связано с этим клипом (цепочка встык вправо и клипы, стоящие над или под ней), становится дорожкой timeline.
-- Блок можно двигать: **дорожка едет вместе с ним**. Блок можно удалить, тянуть за верх/низ (высота) и отменять действия через ⌘Z. Клипом он не является: резать и подрезать его нельзя.
-- **Экспорт**: ⌘E, «Файл → Экспортировать timeline…» или правый клик по блоку → «Экспортировать…». Выберите, куда сохранить файл `.mp4`; идёт окно прогресса с кнопкой «Отмена», в конце файл показывается в Finder.
-- Время 0 в экспортируемом видео — правый край блока. Клипы, стоящие друг над другом, экспортируются как при просмотре: виден верхний, звук смешивается. Кадр результата берётся по первому клипу (остальные вписываются с полями), частота кадров — из настроек.
-- Если к блоку ничего не прикреплено, экспорт сообщит об этом.
-- **Клик по блоку** сразу ставит жёлтую линию в начало его дорожки (на клип, который виден в первый момент), а если плавающее превью открыто, оно показывает первый кадр таймлайна (закрытое превью само не открывается).
-- **Проиграть таймлайн с начала**: выделите чёрный блок (клик по нему) и нажмите пробел — дорожка играет в превью с самого начала (от правого края блока), со всеми слоями и звуком. Повторный пробел — стоп.
-- **Блок подстраивается под дорожку по высоте**: когда к прикреплённой дорожке сверху или снизу прилипают новые клипы (слои), чёрный блок растягивается, чтобы закрывать её всю. Над клипами стоит шкала, и верх блока всегда вровень с её верхом — при любом зуме блок сверху подрастает или уменьшается вместе со шкалой. Если всё открепить, блок возвращается к обычной высоте. Пока к блоку что-то прикреплено, его высота задаётся дорожкой (тянуть за верх/низ бесполезно).
-- **Шкала дорожки timeline видна всегда**, пока к блоку что-то прикреплено: она идёт от правого края блока (время 0) до конца дорожки, над клипами. Жёлтая линия на клипах дорожки заходит и в эту шкалу.
-- При 100% и ближе шкала обычной высоты; при отдалении она становится выше (вместе с подписями), чтобы оставаться читаемой, но не выше 3 секунд сетки по вертикали (трёх промежутков между точками); при ещё большем отдалении она уменьшается вместе с канвасом. Она видна и при таком отдалении, когда точки сетки и остальные шкалы уже скрыты.
+## Layers (Stacked Clips)
 
-## Слои (клипы друг над другом)
+- Drag a clip to the top or bottom edge of another clip to snap it flush (pink guide line); its start or end aligns with the neighbor.
+- Stacked clips behave like NLE video tracks: where clips overlap in time, **the top clip is visible** and covers the clip below. Where there is no top clip, the lower clip shows through; gaps render black.
+- Audio from all stacked clips is mixed together.
+- To unstack a clip, drag it away so there is a gap — clips with a gap are not linked.
 
-- Если тянуть клип к верхнему или нижнему краю другого клипа, он прилипает вплотную (розовая линия показывает стык), а его начало или конец выравниваются по тому клипу.
-- Клипы, стоящие вплотную друг над другом, работают как дорожки видеомонтажки: когда они пересекаются по времени, **в превью показывается верхний клип**, нижний перекрыт.
-- Это действует и при наведении (на нижнем клипе в превью — кадр верхнего в этот момент), и при воспроизведении. Где верхнего клипа нет, виден нижний; где нет ни одного — чёрный кадр.
-- Звук всех клипов стопки смешивается.
-- Имя файла клипа, под которым вплотную стоит другой клип, показывается на самом клипе в левом верхнем углу.
-- Чтобы разорвать слои, отодвиньте клип от соседа — клипы с зазором не связаны.
+## Groups
 
-## Группы
+- **Group:** `⌘G` or right-click → **Group**.
+- **Ungroup:** `⇧⌘G` or right-click → **Ungroup**.
+- A colored title bar ("Group N") appears above the group spanning its full width.
+- **Group color:** right-click the title bar to choose a color (gray, red, orange, yellow, green, teal, blue, purple, pink). Undoable via `⌘Z`.
 
-- **Сгруппировать**: ⌘G или правый клик → «Сгруппировать».
-- **Разгруппировать**: ⇧⌘G или правый клик → «Разгруппировать».
-- Над группой, выше шкалы, появляется цветной прямоугольник на всю её длину с названием «Группа N». Рамки вокруг клипов группы нет.
-- **Цвет группы**: правый клик по этому прямоугольнику → выбрать цвет (серый, красный, оранжевый, жёлтый, зелёный, бирюзовый, синий, фиолетовый, розовый). Смена цвета отменяется через ⌘Z.
+**Closed groups** move and select as a single unit; individual clips inside cannot be trimmed, resized, or split.
 
-**Закрытая группа** двигается и выделяется только целиком: клик по клипу или по цветному прямоугольнику с названием выделяет всю группу. Клипы внутри нельзя выделить по одному, подрезать, растянуть или разрезать.
+**Open a group for editing** by double-clicking any clip in the group, double-clicking its title bar, or right-clicking → **Edit Group**. Inside an open group:
+- Clips can be selected, moved, trimmed, resized, and razor-cut individually.
+- Marquee selection only selects clips within the open group.
+- A single shared time ruler stays visible across the full span of the group.
 
-**Открыть группу для редактирования** можно двойным кликом по её клипу или прямоугольнику с названием или через правый клик → «Редактировать группу». Внутри открытой группы:
+Exit group editing with `Esc` or by clicking outside the group.
 
-- клипы выделяются и двигаются по одному;
-- работают подрезка, высота и razor cut двойным кликом;
-- рамка выделения выбирает только клипы этой группы;
-- над группой всё время видна одна общая шкала времени — от начала первого клипа до конца последнего (шкалы отдельных цепочек на это время не показываются).
+## Context Menu (Right-Click)
 
-В открытой группе вокруг её клипов рисуется тонкий пунктир, а в прямоугольнике с названием написано «редактирование».
+- **On a clip:** Copy, Paste After Clip, Clip Info, Detach/Merge Audio, Group/Ungroup, Edit Group, Delete.
+- **On empty canvas:** Paste (at click point), Add Timeline, Group Selected.
 
-Выйти из группы: Esc или клик за её пределами.
+**Clip Info (`⌘⌥I`):** resolution, frame rate, codec, bitrate, audio info, capture date, file dates, size, and path.
 
-## Контекстное меню (правый клик)
+## Undo & Redo
 
-- **На клипе**: Копировать, Вставить после клипа, Информация, Сгруппировать / Разгруппировать, Редактировать группу, Удалить.
-- **На пустом месте**: Вставить (в точку клика), Сгруппировать выделенное.
+- **`⌘Z`** to undo, **`⇧⌘Z`** to redo. The Edit menu shows the action name.
+- Undoable actions: import, move, resize height, trim, razor cut, delete, detach/merge audio, group/ungroup, group color, timeline rename.
+- Excluded from history: selection, playhead position, zoom, and canvas pan.
 
-**Информация о клипе** (⌘⌥I): разрешение, частота кадров, кодек, битрейт, звук, дата съёмки, даты файла, размер, путь.
+## Copy & Paste
 
-## Отмена и повтор
+- `⌘C` copies selected clips as files (can also be pasted into Finder).
+- `⌘V` with one clip selected pastes immediately after it; otherwise pastes at screen center. Repeated `⌘V` places clips end-to-end.
 
-- **⌘Z** — отменить, **⇧⌘Z** — повторить. В меню «Правка» видно, что именно отменится: «Отменить: Подрезка».
-- Отменяются: добавление клипов, перемещение, высота, подрезка, razor cut, удаление, группировка и разгруппировка.
-- Не попадают в историю: выделение, жёлтая линия, зум и положение канваса.
-- Удалённый клип после отмены возвращается целиком, с уже загруженными кадрами.
+## Settings (Gear Icon, `⌘,`)
 
-## Копирование и вставка
+- **Hide clip names:** hides filenames below clips (enabled by default; group names stay visible).
+- **Project frame rate:** `23.976`, `24`, `25`, `29.97`, `30`, `50`, `59.94`, `60` fps. Controls frame stepping, trimming quantization, timecodes, and ruler ticks.
+- **WhisperKit models & language:** download and select local CoreML models and default transcription language.
 
-- ⌘C копирует выделенные клипы как файлы; их можно вставить и в Finder.
-- ⌘V при одном выделенном клипе вставляет сразу после него, иначе — в центр экрана. Повторное ⌘V выстраивает клипы встык.
+## Keyboard Shortcuts
 
-## Настройки (шестерёнка, ⌘,)
-
-**Скрыть названия клипов** — прячет подписи с именами файлов под клипами (включено по умолчанию; названия групп не скрываются).
-
-**Частота кадров проекта**: 23.976, 24, 25, 29.97, 30, 50, 59.94, 60 fps. От неё зависят шаг кадров при наведении и подрезке, таймкоды и деления шкалы. Значение запоминается.
-
-## Горячие клавиши
-
-| Клавиши | Действие |
+| Shortcut | Action |
 |---|---|
-| ⌘Z / ⇧⌘Z | отменить / повторить |
-| ⌘I | импорт видео |
-| T | перейти к блоку Timeline (по кругу) |
-| ⌘T | добавить блок Timeline |
-| ⌘E | экспортировать timeline |
-| ⌘C / ⌘V | копировать / вставить |
-| ⌫ | удалить |
-| ⌘A | выделить всё |
-| Esc | снять выделение / выйти из группы |
-| ⌘G / ⇧⌘G | сгруппировать / разгруппировать |
-| ⌘⌥I | информация о клипе |
-| Пробел | играть / стоп (тап); двигать канвас (зажать + тянуть) |
-| P / ⇧⌘P | плавающее превью |
-| ⌘= / ⌘− / + / − | зум |
-| ⌘0, Shift+0 | 100% |
-| ⌘1, Shift+1 | показать всё |
-| ⌘, | настройки |
-| ⌃⌘F | полноэкранный режим |
+| `⌘Z` / `⇧⌘Z` | Undo / Redo |
+| `⌘I` | Import video or audio |
+| `T` | Jump to Timeline block (cycles through blocks) |
+| `⌘T` | Add Timeline block |
+| `⌘E` | Export timeline |
+| `⌘C` / `⌘V` | Copy / Paste |
+| `⌫` | Delete |
+| `⌘A` | Select all |
+| `Esc` | Clear selection / Exit group editing |
+| `⌘G` / `⇧⌘G` | Group / Ungroup |
+| `⌘⌥I` | Clip info |
+| `Space` | Play / Stop (tap); Pan canvas (hold + drag) |
+| `P` / `⇧⌘P` | Toggle floating preview |
+| `⌘=` / `⌘−` / `+` / `−` | Zoom in / out |
+| `⌘0`, `Shift+0` | Zoom to 100% |
+| `⌘1`, `Shift+1` | Zoom to fit all |
+| `⌘,` | Settings |
+| `⌃⌘F` | Full-screen mode |

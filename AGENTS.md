@@ -1,22 +1,26 @@
-# Правила проекта Cutboard
+# Cutboard Project Rules
 
-## Философия продукта (AI-First)
+## Product Philosophy (AI-First)
 
-- **ИИ на первом месте, человек — на втором.** При проектировании любых фич, структур данных и API главный пользователь Cutboard — ИИ-агент (через MCP). Удобство ручного UI важно, но вторично: предполагается, что основную работу выполняет ИИ, а человек вмешивается только для обзора и точечных правок.
-- **Канвас — неизменное ядро.** Бесконечный пространственный канвас (время по горизонтали, слои и варианты по вертикали, блоки `Timeline`) — core-идея приложения и не меняется.
-- **Всё остальное может меняться.** Любые другие механики, UI-элементы, модель клипов/стыков и MCP-инструменты допустимо и нужно пересматривать, если этого требует реальный процесс монтажа и эффективность ИИ.
-- Актуальный план развития под ИИ зафиксирован в `ROADMAP.md`.
+- **AI first, human second.** When designing any feature, data structure, or API, the primary user of Cutboard is an AI agent (via MCP). Manual UI ergonomics matter, but are secondary: the AI is expected to handle the bulk of the editing work while the human steps in for review and surgical tweaks.
+- **The canvas is the immutable core.** The infinite spatial canvas (time on the horizontal axis, layers and variants on the vertical axis, `Timeline` blocks) is the core idea of the application and does not change.
+- **Everything else can evolve.** Any other mechanics, UI elements, clip/cut models, and MCP tools may and should be reconsidered whenever real editing workflows and AI effectiveness require it.
+- The active AI-first development plan is maintained in `ROADMAP.md`.
 
-## Сборка и инструменты
+## Repository Language Rule
 
-- После сборки `build/Cutboard.app` (через `./scripts/bundle.sh`) обязательно проверяй, запущено ли приложение `Cutboard`, и если запущено — закрывай старый процесс и запускай обновлённую сборку:
+- **English only for everything pushed to GitHub.** All tracked documentation (`.md` files), skills, commit messages, PR descriptions, and new code comments must be written in English.
+
+## Build & Tooling
+
+- After building `build/Cutboard.app` (via `./scripts/bundle.sh`), always check if `Cutboard` is currently running; if so, quit the old process and launch the updated build:
 
 ```bash
 if pgrep -x Cutboard >/dev/null; then pkill -x Cutboard && sleep 0.3 && open build/Cutboard.app; fi
 ```
 
-- **MCP-сервер:** встроен в бинарник (`build/Cutboard.app/Contents/MacOS/Cutboard --mcp`), общается с запущенным `Cutboard.app` через Unix-сокет `~/Library/Application Support/Cutboard/mcp.sock`.
-- **Модели WhisperKit:** не включаются в `.app` — скачиваются пользователем в `~/Library/Application Support/Cutboard/Models/` через Настройки (`⌘,`) или MCP (`download_whisper_model`).
-- **Как агенту «смотреть» и «слушать» видео:**
-  - **Зрение (кадры):** вызывай MCP `render_contact_sheet` (передай `id` клипа на канвасе или `path` к файлу; параметры `frame_count` до 24, `tile_width`, `columns`). Инструмент нативно (~0.5 с на 4K HEVC) сохраняет JPEG-сетку с впечатанными таймкодами в `~/Library/Application Support/Cutboard/Previews/` и возвращает `output_path` + `timestamps` — открывай этот JPEG инструментом чтения изображений, чтобы оценить планы и выбрать точки реза.
-  - **Слух (речь):** вызывай MCP `transcribe_clip` (`id` или `path`). Если известен язык речи (например, русский), передавай `language: "ru"` явно — автоопределение может ошибаться на шумном или тихом начале клипа. Для проверки/скачивания моделей используй `list_whisper_models` / `download_whisper_model`.
+- **MCP server:** built directly into the binary (`build/Cutboard.app/Contents/MacOS/Cutboard --mcp`), communicating with the running `Cutboard.app` over the Unix domain socket `~/Library/Application Support/Cutboard/mcp.sock`.
+- **WhisperKit models:** not bundled inside `.app` — downloaded on demand to `~/Library/Application Support/Cutboard/Models/` via Settings (`⌘,`) or MCP (`download_whisper_model`).
+- **How an agent "sees" and "hears" video:**
+  - **Vision (frames):** call MCP `render_contact_sheet` (pass a canvas clip `id` or a local file `path`; options include `frame_count` up to 24, `tile_width`, `columns`). It natively (~0.5s on 4K HEVC) renders a JPEG frame grid with burned-in timestamps to `~/Library/Application Support/Cutboard/Previews/` and returns `output_path` + `timestamps` — open that JPEG with an image-reading tool to evaluate shots and choose cut points.
+  - **Hearing (speech):** call MCP `transcribe_clip` (`id` or `path`). If the spoken language is known (e.g. Russian), pass `language: "ru"` explicitly — auto-detection can misfire on noisy or quiet clip openings. Use `list_whisper_models` / `download_whisper_model` to inspect or download models.
