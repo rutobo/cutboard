@@ -1,0 +1,63 @@
+import AppKit
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    private var window: NSWindow!
+    private var canvas: CanvasView!
+    private let settingsAccessory = SettingsAccessory()
+    private var mcpServer: MCPIPCServer?
+
+    @objc func showSettings(_ sender: Any?) {
+        settingsAccessory.toggle(sender)
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.mainMenu = MainMenu.build()
+
+        canvas = CanvasView(frame: NSRect(x: 0, y: 0, width: 1280, height: 800))
+
+        window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1280, height: 800),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = "Cutboard"
+        window.titlebarAppearsTransparent = true
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.minSize = NSSize(width: 480, height: 320)
+        window.contentView = canvas
+        window.addTitlebarAccessoryViewController(settingsAccessory)
+        window.center()
+        window.setFrameAutosaveName("CutboardMainWindow")
+        window.makeKeyAndOrderFront(nil)
+        window.makeFirstResponder(canvas)
+
+        // Файлы, переданные аргументами командной строки (удобно для разработки).
+        let args = CommandLine.arguments.dropFirst()
+            .filter { !$0.hasPrefix("-") }
+            .map { URL(fileURLWithPath: $0) }
+        if !args.isEmpty { canvas.importVideos(args) }
+
+        let server = MCPIPCServer { [weak canvas] name, toolArgs in
+            guard let canvas else {
+                return .failure(.init(message: "Окно Cutboard недоступно."))
+            }
+            return await canvas.handleMCPTool(name: name, args: toolArgs)
+        }
+        server.start()
+        mcpServer = server
+
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        mcpServer?.stop()
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        canvas?.importVideos(urls)
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+}

@@ -1,0 +1,11 @@
+.build/
+build/
+.swiftpm/
+*.xcodeproj/xcuserdata/
+.DS_Store
+
+# Local media & internal notes
+test_videos/
+reports/
+research_notes/
+ideas.md
