@@ -1,6 +1,6 @@
 import Foundation
 
-/// Частота кадров проекта (всего канваса).
+/// Project frame rate (applies to the entire canvas).
 struct FrameRate: Hashable {
     let fps: Double
     let title: String
@@ -17,16 +17,16 @@ struct FrameRate: Hashable {
     ]
     static let standard = FrameRate(fps: 30, title: "30")
 
-    /// Номинальное число кадров в секунде таймкода (29.97 → 30, non-drop-frame).
+    /// Nominal frames per second for timecode (29.97 → 30, non-drop-frame).
     var nominal: Int { Int(fps.rounded()) }
 
-    /// Номер кадра, в котором находится время `t` (эпсилон гасит ошибки округления).
+    /// Frame index containing time `t` (epsilon absorbs rounding errors).
     func frameIndex(_ t: Double) -> Int { Int((max(t, 0) * fps + 1e-3).rounded(.down)) }
 
-    /// Начало кадра, содержащего `t`.
+    /// Start time of the frame containing `t`.
     func quantize(_ t: Double) -> Double { Double(frameIndex(t)) / fps }
 
-    /// Таймкод `M:SS:FF` или `H:MM:SS:FF`.
+    /// Timecode formatted as `M:SS:FF` or `H:MM:SS:FF`.
     func timecode(_ t: Double) -> String {
         let f = frameIndex(t), n = nominal
         let total = f / n, ff = f % n
@@ -42,7 +42,7 @@ extension Notification.Name {
     static let subtitlesVisibilityDidChange = Notification.Name("CutboardSubtitlesVisibilityDidChange")
 }
 
-/// Настройки проекта. Пока проект один — синглтон, значение хранится в UserDefaults.
+/// Project settings. Singleton for the active project, backed by UserDefaults.
 @MainActor
 final class ProjectSettings {
     static let shared = ProjectSettings()
@@ -59,7 +59,7 @@ final class ProjectSettings {
 
     private let hideNamesKey = "hideClipNames"
 
-    /// Скрыть имена файлов под клипами. По умолчанию имена скрыты.
+    /// Hide filenames under clips. Hidden by default.
     var hideClipNames: Bool {
         didSet {
             guard hideClipNames != oldValue else { return }
@@ -70,7 +70,7 @@ final class ProjectSettings {
 
     private let showSubtitlesKey = "showSubtitles"
 
-    /// Показывать субтитры поверх видео после транскрипции. По умолчанию включены.
+    /// Show subtitles overlaid on video after transcription. Enabled by default.
     var showSubtitles: Bool {
         didSet {
             guard showSubtitles != oldValue else { return }

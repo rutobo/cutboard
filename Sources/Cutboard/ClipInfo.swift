@@ -1,8 +1,8 @@
 import AppKit
 import AVFoundation
 
-/// Подробная информация о файле клипа. Загружается по запросу (при открытии «Информация»),
-/// чтобы не замедлять импорт.
+/// Detailed metadata for a clip file. Loaded on demand when opening Clip Info
+/// so importing stays fast.
 struct ClipInfo {
     var rows: [(String, String)] = []
 }
@@ -11,48 +11,48 @@ extension CanvasItem {
     func loadInfo() async -> ClipInfo {
         var info = ClipInfo()
         let rate = ProjectSettings.shared.frameRate
-        info.rows.append(("Имя", name))
-        info.rows.append(("Длительность", "\(rate.timecode(duration))  (\(String(format: "%.2f", duration)) с)"))
+        info.rows.append(("Name", name))
+        info.rows.append(("Duration", "\(rate.timecode(duration))  (\(String(format: "%.2f", duration)) s)"))
 
         if let track = try? await asset.loadTracks(withMediaType: .video).first {
             if let (natural, transform, fps, formats) = try? await track.load(
                 .naturalSize, .preferredTransform, .nominalFrameRate, .formatDescriptions) {
                 let r = CGRect(origin: .zero, size: natural).applying(transform)
-                info.rows.append(("Разрешение", "\(Int(abs(r.width))) × \(Int(abs(r.height)))"))
-                info.rows.append(("Частота кадров", fps > 0 ? String(format: "%.3g fps", fps) : "—"))
+                info.rows.append(("Resolution", "\(Int(abs(r.width))) × \(Int(abs(r.height)))"))
+                info.rows.append(("Frame Rate", fps > 0 ? String(format: "%.3g fps", fps) : "—"))
                 if let desc = formats.first {
-                    info.rows.append(("Кодек", Self.codecName(CMFormatDescriptionGetMediaSubType(desc))))
+                    info.rows.append(("Codec", Self.codecName(CMFormatDescriptionGetMediaSubType(desc))))
                 }
             }
             if let bitrate = try? await track.load(.estimatedDataRate), bitrate > 0 {
-                info.rows.append(("Битрейт видео", String(format: "%.1f Мбит/с", bitrate / 1_000_000)))
+                info.rows.append(("Video Bitrate", String(format: "%.1f Mbps", bitrate / 1_000_000)))
             }
         }
 
         let audio = (try? await asset.loadTracks(withMediaType: .audio)) ?? []
-        info.rows.append(("Звук", audio.isEmpty ? "нет" : "\(audio.count) дорожк\(audio.count == 1 ? "а" : "и")"))
+        info.rows.append(("Audio", audio.isEmpty ? "None" : "\(audio.count) track\(audio.count == 1 ? "" : "s")"))
 
         let dateFormatter = DateFormatter()
         dateFormatter.dateStyle = .medium
         dateFormatter.timeStyle = .medium
 
-        // Дата съёмки из метаданных контейнера (если камера её записала).
+        // Capture date from container metadata (if recorded by the camera).
         if let item = try? await asset.load(.creationDate),
            let date = try? await item.load(.dateValue) {
-            info.rows.append(("Дата съёмки", dateFormatter.string(from: date)))
+            info.rows.append(("Captured", dateFormatter.string(from: date)))
         }
 
         let values = try? url.resourceValues(forKeys: [.creationDateKey, .contentModificationDateKey, .fileSizeKey])
         if let created = values?.creationDate {
-            info.rows.append(("Файл создан", dateFormatter.string(from: created)))
+            info.rows.append(("File Created", dateFormatter.string(from: created)))
         }
         if let modified = values?.contentModificationDate {
-            info.rows.append(("Файл изменён", dateFormatter.string(from: modified)))
+            info.rows.append(("File Modified", dateFormatter.string(from: modified)))
         }
         if let size = values?.fileSize {
-            info.rows.append(("Размер", ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file)))
+            info.rows.append(("Size", ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file)))
         }
-        info.rows.append(("Путь", url.deletingLastPathComponent().path))
+        info.rows.append(("Path", url.deletingLastPathComponent().path))
         return info
     }
 
@@ -73,7 +73,7 @@ extension CanvasItem {
     }
 }
 
-/// Поповер «Информация о клипе».
+/// "Clip Info" popover.
 @MainActor
 final class ClipInfoViewController: NSViewController {
     private let item: CanvasItem
@@ -88,7 +88,7 @@ final class ClipInfoViewController: NSViewController {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     override func loadView() {
-        let title = NSTextField(labelWithString: "Информация о клипе")
+        let title = NSTextField(labelWithString: "Clip Info")
         title.font = .systemFont(ofSize: 13, weight: .semibold)
 
         grid.rowSpacing = 6

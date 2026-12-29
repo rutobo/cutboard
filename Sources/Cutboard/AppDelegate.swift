@@ -33,7 +33,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         window.makeKeyAndOrderFront(nil)
         window.makeFirstResponder(canvas)
 
-        // Файлы, переданные аргументами командной строки (удобно для разработки).
+        // Files passed as command-line arguments (convenient for development).
         let args = CommandLine.arguments.dropFirst()
             .filter { !$0.hasPrefix("-") }
             .map { URL(fileURLWithPath: $0) }
@@ -41,7 +41,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let server = MCPIPCServer { [weak canvas] name, toolArgs in
             guard let canvas else {
-                return .failure(.init(message: "Окно Cutboard недоступно."))
+                return .failure(.init(message: "Cutboard window is unavailable."))
             }
             return await canvas.handleMCPTool(name: name, args: toolArgs)
         }

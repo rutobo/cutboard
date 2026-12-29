@@ -11,7 +11,7 @@ enum MCPSocket {
         let appSupport = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/Cutboard", isDirectory: true)
         let preferred = appSupport.appendingPathComponent("mcp.sock").path
-        // sockaddr_un.sun_path на macOS — 104 байта включая нуль-терминатор.
+        // sockaddr_un.sun_path on macOS is 104 bytes including the null terminator.
         if preferred.utf8.count < 103 {
             return preferred
         }
@@ -74,11 +74,11 @@ enum MCPSocket {
     static func sendRequest(_ payload: [String: Any]) -> Result<[String: Any], MCPError> {
         let sockPath = path
         guard var addr = makeAddress(sockPath) else {
-            return .failure(.init(message: "Слишком длинный путь к сокету: \(sockPath)"))
+            return .failure(.init(message: "Socket path is too long: \(sockPath)"))
         }
         let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else {
-            return .failure(.init(message: "Не удалось создать Unix-сокет."))
+            return .failure(.init(message: "Failed to create Unix domain socket."))
         }
         defer { Darwin.close(fd) }
 
@@ -92,21 +92,21 @@ enum MCPSocket {
         }
         guard connected == 0 else {
             return .failure(.init(
-                message: "Cutboard.app не запущен или IPC-сокет недоступен (\(sockPath)). Запустите Cutboard и повторите запрос."
+                message: "Cutboard.app is not running or its IPC socket is unavailable (\(sockPath)). Launch Cutboard and try again."
             ))
         }
 
         guard var reqData = try? JSONSerialization.data(withJSONObject: payload, options: []) else {
-            return .failure(.init(message: "Не удалось сериализовать запрос."))
+            return .failure(.init(message: "Failed to serialize request."))
         }
         reqData.append(0x0A)
         guard writeAll(fd: fd, data: reqData) else {
-            return .failure(.init(message: "Не удалось отправить запрос в Cutboard.app."))
+            return .failure(.init(message: "Failed to send request to Cutboard.app."))
         }
 
         guard let respData = readLine(fd: fd),
               let resp = (try? JSONSerialization.jsonObject(with: respData)) as? [String: Any] else {
-            return .failure(.init(message: "Пустой или некорректный ответ от Cutboard.app."))
+            return .failure(.init(message: "Empty or invalid response from Cutboard.app."))
         }
         return .success(resp)
     }
@@ -424,7 +424,7 @@ enum MCPStdioServer {
     static let protocolVersion = "2024-11-05"
 
     static func run() {
-        // Пишем ответы строго в stdout, любые диагностические сообщения — в stderr.
+        // Write responses strictly to stdout; any diagnostic output goes to stderr.
         while let line = Swift.readLine(strippingNewline: true) {
             let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty,
@@ -610,13 +610,13 @@ final class MCPIPCServer: @unchecked Sendable {
         guard let line = MCPSocket.readLine(fd: fd),
               let req = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any],
               let name = req["name"] as? String else {
-            send(fd: fd, ["ok": false, "error": "Некорректный IPC-запрос."])
+            send(fd: fd, ["ok": false, "error": "Invalid IPC request."])
             return
         }
         let args = req["arguments"] as? [String: Any] ?? [:]
 
         let sema = DispatchSemaphore(value: 0)
-        var response: [String: Any] = ["ok": false, "error": "Нет ответа"]
+        var response: [String: Any] = ["ok": false, "error": "No response"]
         Task { @MainActor in
             let result = await self.handler(name, args)
             switch result {

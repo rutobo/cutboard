@@ -1,16 +1,16 @@
 import AppKit
 import AVFoundation
 
-/// Видео-объект на канвасе. Хранит только метаданные и миниатюры —
-/// сам файл остаётся на диске и декодируется по требованию (мини-плеером).
+/// Video object on the canvas. Stores only metadata and thumbnails —
+/// the media file stays on disk and is decoded on demand (by the mini player).
 ///
-/// Вдоль клипа идёт лента кадров: плитки высотой с клип и в пропорциях видео,
-/// каждая показывает кадр в момент своего левого края. Плиток тем больше,
-/// чем ниже клип, — так плотностью ленты управляет высота клипа.
+/// A filmstrip runs along the clip: tiles match the clip height and video aspect ratio,
+/// each showing the frame at its left edge. Shorter clips fit more tiles,
+/// so clip height controls filmstrip density.
 @MainActor
 final class CanvasItem {
-    /// `block` — не видео, а служебный блок «Timeline» (к нему справа цепляется дорожка для экспорта).
-    /// Все клиповые функции требуют `.ready`, поэтому блок они пропускают.
+    /// `block` is not a video, but a "Timeline" marker block (tracks attach to its right for export).
+    /// All clip operations require `.ready`, so they skip timeline blocks.
     enum State { case loading, ready, failed, block }
 
     let id = UUID()
@@ -18,7 +18,7 @@ final class CanvasItem {
     let asset: AVURLAsset
     let layer = CALayer()
 
-    /// Положение и размер в мировых координатах канваса.
+    /// Position and size in canvas world coordinates.
     var frame: CGRect {
         didSet {
             syncLayer()
@@ -26,41 +26,41 @@ final class CanvasItem {
         }
     }
     private(set) var state: State = .loading
-    /// Длительность клипа на канвасе (после razor cut — длина куска).
+    /// Clip duration on the canvas (after a razor cut, the length of the piece).
     private(set) var duration: Double = 0
-    /// С какого места файла начинается клип, в секундах.
+    /// Start offset within the source file, in seconds.
     private(set) var sourceStart: Double = 0
-    /// Полная длительность файла — предел, до которого клип можно удлинить.
+    /// Full source file duration — the maximum length the clip can be extended to.
     private(set) var fileDuration: Double = 0
     private(set) var aspect: CGFloat = 16.0 / 9.0
 
-    /// Видео или отделённое аудио.
+    /// Video or detached audio.
     enum Kind { case video, audio }
     private(set) var kind: Kind = .video
     var isAudio: Bool { kind == .audio }
 
-    /// Звук клипа. У видео — по умолчанию его собственная дорожка (nil, если звука нет
-    /// или он отделён). У аудиоклипа — всегда есть.
+    /// Clip audio. Video clips default to their own track (nil if silent
+    /// or detached). Audio clips always have one.
     var audio: LinkedAudio?
 
-    /// Субтитры (таймкоды в секундах исходного файла — сохраняют синхронизацию при разрезе и подрезке).
+    /// Subtitles (timecodes in source-file seconds — stay in sync across splits and trims).
     var subtitles: [TranscriptSegment] = []
 
-    /// Текст субтитра для момента `localTime` (секунды от начала клипа).
+    /// Subtitle text at `localTime` (seconds from the start of the clip).
     func subtitleText(atClipTime localTime: Double) -> String? {
         guard !subtitles.isEmpty else { return nil }
         let t = sourceStart + localTime
         return subtitles.first(where: { t >= $0.start - 0.05 && t <= $0.end + 0.05 })?.text
     }
 
-    /// Отрезок клипа (секунды клипа), где звук реально есть.
+    /// Clip range (in clip seconds) where audio is actually present.
     var audibleRange: ClosedRange<Double>? {
         guard let a = audio else { return nil }
         let a0 = max(0, a.rangeStart - a.zero), a1 = min(duration, a.rangeEnd - a.zero)
         return a1 > a0 + 1e-4 ? a0...a1 : nil
     }
 
-    // Слои аудиополосы: фон и волна.
+    // Audio strip layers: background and waveform.
     private let audioBackground = CALayer()
     private let waveLayer = CAShapeLayer()
     private let videoBackground = CALayer()
@@ -69,29 +69,29 @@ final class CanvasItem {
         if isTimeline { return title }
         return isAudio ? "♪ " + url.lastPathComponent : url.lastPathComponent
     }
-    /// Название блока Timeline (переименовывается двойным кликом).
+    /// Title of the Timeline block (renamed via double-click).
     var title = "Timeline"
-    /// Блок Timeline подогнан по высоте под прикреплённую дорожку.
+    /// Whether the Timeline block height has been auto-fitted to its attached track.
     var timelineAutoSized = false
-    /// Насколько блок визуально выше своей рамки (мир): канвас задаёт так, чтобы верх блока
-    /// был вровень с верхом шкалы дорожки при любом зуме.
+    /// How far the block visually extends above its frame (world units): set by the canvas
+    /// so the block top aligns with the track ruler top at any zoom level.
     var visualTopExtension: CGFloat = 0 {
         didSet { if abs(visualTopExtension - oldValue) > 0.0001 { syncLayer() } }
     }
-    /// Рамка с учётом визуального продолжения вверх (для отрисовки, выделения и попадания мышью).
+    /// Frame including the upward visual extension (for drawing, selection, and hit testing).
     var visualFrame: CGRect {
         CGRect(x: frame.minX, y: frame.minY - visualTopExtension,
                width: frame.width, height: frame.height + visualTopExtension)
     }
     var isTimeline: Bool { state == .block }
 
-    /// Размер блока Timeline: высота обычного клипа (кадр 16:9), ширина — 11 точек сетки.
+    /// Size of a Timeline block: height of a standard clip (16:9 frame), width of 11 grid dots.
     static let timelineSize = CGSize(width: Timeline.width(forSeconds: 11), height: Timeline.defaultClipHeight)
 
-    /// Чёрный блок «Timeline». Подпись рисует канвас.
+    /// Black "Timeline" block. The label is drawn by the canvas.
     init(timelineAt origin: CGPoint) {
         url = URL(string: "timeline://block")!
-        asset = AVURLAsset(url: url) // не загружается — только заглушка
+        asset = AVURLAsset(url: url) // never loaded — placeholder only
         frame = CGRect(origin: origin, size: Self.timelineSize)
         state = .block
         setupLayer()
@@ -103,40 +103,40 @@ final class CanvasItem {
 
     private var poster: CGImage?
     private var tiles: [CALayer] = []
-    private var tileKeys: [Int64] = []          // время кадра плитки в файле, мс
+    private var tileKeys: [Int64] = []          // tile frame timestamp in file, ms
     private var thumbs: [Int64: CGImage] = [:]
-    private var thumbOrder: [Int64] = []        // порядок загрузки — для вытеснения
+    private var thumbOrder: [Int64] = []        // load order for cache eviction
     private var pending: [Int64] = []
     private var worker: Task<Void, Never>?
     private var visibleKeys: Set<Int64> = []
 
-    /// Сколько миниатюр держим в памяти на клип.
+    /// Maximum thumbnails kept in memory per clip.
     private static let thumbBudget = 100
-    /// Больше плиток на клип не делаем — плитки становятся шире и кадр обрезается.
+    /// Cap on tiles per clip — beyond this, tiles widen and frames crop.
     private static let maxTiles = 400
 
     private lazy var stripGenerator: AVAssetImageGenerator = {
         let g = AVAssetImageGenerator(asset: asset)
         g.appliesPreferredTrackTransform = true
         g.maximumSize = CGSize(width: 480, height: 200)
-        // Небольшой допуск: декодер может взять ближайший ключевой кадр — это сильно быстрее.
+        // Small tolerance lets the decoder pick the nearest keyframe, which is much faster.
         g.requestedTimeToleranceBefore = CMTime(value: 1, timescale: 10)
         g.requestedTimeToleranceAfter = CMTime(value: 1, timescale: 10)
         return g
     }()
 
-    /// - Parameter origin: левый верхний угол; левый край — начало клипа на шкале времени.
+    /// - Parameter origin: top-left corner; left edge is the clip start on the time axis.
     init(url: URL, origin: CGPoint) {
         self.url = url
         self.asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
-        // Пока длительность неизвестна — заглушка на 10 секунд.
+        // Placeholder 10-second width until duration is loaded.
         self.frame = CGRect(origin: origin,
                             size: CGSize(width: Timeline.width(forSeconds: 10), height: Timeline.defaultClipHeight))
         setupLayer()
         syncLayer()
     }
 
-    /// Аудиофайл (mp3, wav, m4a…) — сразу аудиоклип. Длительность узнаётся в `load()`.
+    /// Audio file (mp3, wav, m4a…) — starts as an audio clip. Duration is loaded in `load()`.
     init(audioFileAt url: URL, origin: CGPoint) {
         self.url = url
         self.asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
@@ -148,7 +148,7 @@ final class CanvasItem {
         syncLayer()
     }
 
-    /// Кусок уже загруженного клипа (для razor cut): тот же файл и asset, другой отрезок.
+    /// Slice of an already-loaded clip (for razor cut): same file and asset, different range.
     private init(pieceOf parent: CanvasItem, sourceStart: Double, duration: Double, frame: CGRect) {
         url = parent.url
         asset = parent.asset
@@ -159,11 +159,11 @@ final class CanvasItem {
         aspect = parent.aspect
         state = parent.state
         poster = parent.poster
-        // Миниатюры привязаны ко времени в файле — у кусков одного файла они общие.
+        // Thumbnails are keyed by file timestamp — shared across pieces of the same file.
         thumbs = parent.thumbs
         thumbOrder = parent.thumbOrder
         kind = parent.kind
-        // Звук правого куска — тот же, но момент 0 сдвинут на место разреза.
+        // Right piece keeps the same audio, shifted so time 0 aligns with the cut point.
         audio = parent.audio?.shifted(by: sourceStart - parent.sourceStart)
         subtitles = parent.subtitles
         setupLayer()
@@ -172,7 +172,7 @@ final class CanvasItem {
         relayout()
     }
 
-    /// Аудиоклип, отделённый от видео: тот же файл, только звук.
+    /// Audio clip detached from a video: same file, audio only.
     init(audioFrom link: LinkedAudio, sourceStart: Double, duration: Double, frame: CGRect) {
         url = link.url
         asset = link.asset
@@ -205,8 +205,8 @@ final class CanvasItem {
                          "borderWidth": NSNull()]
     }
 
-    /// Разрезать клип в момент `t` (секунды внутри клипа). Этот клип становится левым
-    /// куском, возвращается новый правый.
+    /// Split the clip at `t` (seconds within the clip). This clip becomes the left
+    /// piece, and the newly created right piece is returned.
     func split(at t: Double) -> CanvasItem? {
         guard state == .ready, t > 0, t < duration else { return nil }
         let rightFrame = CGRect(x: frame.minX + Timeline.width(forSeconds: t), y: frame.minY,
@@ -219,7 +219,7 @@ final class CanvasItem {
         return right
     }
 
-    /// Вернуть состояние из истории (undo/redo).
+    /// Restore state from undo/redo history.
     func restore(sourceStart newStart: Double, duration newDuration: Double, frame newFrame: CGRect) {
         sourceStart = newStart
         duration = newDuration
@@ -227,15 +227,15 @@ final class CanvasItem {
         relayout()
     }
 
-    /// Подрезка за края: новый отрезок файла и новое положение левого края.
+    /// Edge trim: sets a new source range and left-edge X coordinate.
     func trim(sourceStart newStart: Double, duration newDuration: Double, minX: CGFloat) {
-        // Левый край сдвинулся — момент 0 клипа теперь в другом месте файла, звук следует за ним.
+        // Left edge moved — clip time 0 now points to a different file timestamp; keep audio synced.
         audio = audio?.shifted(by: newStart - sourceStart)
         sourceStart = newStart
         duration = newDuration
         frame = CGRect(x: minX, y: frame.minY,
                        width: Timeline.width(forSeconds: newDuration), height: frame.height)
-        relayout() // сместились времена плиток и волны, даже если ширина та же
+        relayout() // tile timestamps and waveform shifted even if width stayed the same
     }
 
     func load(skipPoster: Bool = false) async {
@@ -254,7 +254,7 @@ final class CanvasItem {
             aspect = size.width / max(size.height, 1)
 
             if !skipPoster {
-                // Постер — один маленький кадр; он же заглушка для ещё не загруженных плиток.
+                // Poster is a single small frame, also used as placeholder for unloaded tiles.
                 let generator = AVAssetImageGenerator(asset: asset)
                 generator.appliesPreferredTrackTransform = true
                 generator.maximumSize = CGSize(width: 480, height: 200)
@@ -266,13 +266,13 @@ final class CanvasItem {
             state = .ready
             if (try? await asset.loadTracks(withMediaType: .audio).first) != nil {
                 audio = LinkedAudio(asset: asset, url: url, zero: 0, rangeStart: 0, rangeEnd: duration)
-                // Звук — отдельный блок под картинкой: клип выше на половину, картинка остаётся прежней.
+                // Audio sits in a separate strip below the video: clip grows by 50%, video keeps its height.
                 if frame.height == Timeline.defaultClipHeight {
                     frame.size.height = Timeline.defaultClipHeight * 1.5
                 }
             }
 
-            // Ширина = длительность: одна точка сетки на секунду. Левый край остаётся на месте.
+            // Width = duration: one grid dot per second. Left edge stays fixed.
             frame.size.width = Timeline.width(forSeconds: max(duration, 0.1))
             relayout()
         } catch {
@@ -291,7 +291,7 @@ final class CanvasItem {
             fileDuration = duration
             audio = LinkedAudio(asset: asset, url: url, zero: 0, rangeStart: 0, rangeEnd: duration)
             state = .ready
-            // Ширина = длительность, как у видео.
+            // Width = duration, matching video clips.
             frame.size.width = Timeline.width(forSeconds: max(duration, 0.1))
             relayout()
         } catch {
@@ -302,27 +302,27 @@ final class CanvasItem {
 
     // MARK: - Filmstrip
 
-    /// Высота полосы звука внизу клипа: у видео со звуком — треть клипа (звук вдвое ниже картинки,
-    /// как у отделённого аудиоклипа), у аудиоклипа — весь клип.
+    /// Height of the audio strip at the bottom of the clip: one-third of the clip for video
+    /// with audio (half the video height, matching a detached audio clip); full height for audio clips.
     var audioStripHeight: CGFloat {
         if isAudio { return frame.height }
         return audibleRange == nil ? 0 : (frame.height / 3).rounded()
     }
 
-    /// Высота части клипа под ленту кадров.
+    /// Height of the video filmstrip region.
     private var videoHeight: CGFloat { max(frame.height - audioStripHeight, 1) }
 
     private var tileWidth: CGFloat {
         max(videoHeight * aspect, frame.width / CGFloat(Self.maxTiles), 1)
     }
 
-    /// Перестроить ленту кадров и полосу звука (после изменения размеров, подрезки, разреза, undo).
+    /// Rebuild the filmstrip and audio strip (after resize, trim, split, or undo).
     func relayout() {
         layoutFilmstrip()
         layoutAudio()
     }
 
-    /// Полоса звука: тёмный фон по всей ширине и волна там, где звук есть.
+    /// Audio strip: dark full-width background with waveform wherever audio is present.
     func layoutAudio() {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -339,8 +339,8 @@ final class CanvasItem {
             audioBackground.actions = quiet
             videoBackground.actions = quiet
             waveLayer.actions = quiet
-            videoBackground.zPosition = -1 // под плитками ленты кадров
-            audioBackground.zPosition = 1  // поверх плиток
+            videoBackground.zPosition = -1 // behind filmstrip tiles
+            audioBackground.zPosition = 1  // above tiles
             waveLayer.zPosition = 2
             videoBackground.backgroundColor = Self.videoColor
             audioBackground.backgroundColor = NSColor(calibratedRed: 0.07, green: 0.16, blue: 0.12, alpha: 1).cgColor
@@ -349,15 +349,15 @@ final class CanvasItem {
             layer.addSublayer(audioBackground)
             layer.addSublayer(waveLayer)
         }
-        // У видео со звуком сам клип прозрачный: видео и звук — две части с щелью между ними,
-        // а скругление клипа даёт им 4 общих угла (отделённые клипы — у каждого свои 4).
+        // For video with audio, the clip container itself is transparent: video and audio are two
+        // sections separated by a gap, sharing the clip's 4 rounded corners (detached clips have their own 4).
         if kind == .video { layer.backgroundColor = NSColor.clear.cgColor }
         waveLayer.isHidden = false
         positionAudioStrip()
 
         let strip = audioStripHeight
         if let peaks = WaveformCache.shared.peaks(for: link.url) {
-            let inset = isAudio ? 2 : strip * Self.gapShare + 1 // волна не заходит в щель
+            let inset = isAudio ? 2 : strip * Self.gapShare + 1 // keep waveform clear of the gap
             let area = CGRect(x: Timeline.width(forSeconds: range.lowerBound), y: frame.height - strip + inset,
                               width: Timeline.width(forSeconds: range.upperBound - range.lowerBound),
                               height: max(strip - inset - 2, 1))
@@ -369,16 +369,16 @@ final class CanvasItem {
     }
 
     private static let videoColor = NSColor(white: 0.17, alpha: 1).cgColor
-    /// Щель между видео и звуком — не больше этой доли полосы звука.
+    /// Gap between video and audio, capped at this fraction of the audio strip height.
     private static let gapShare: CGFloat = 0.12
-    /// Щель в мировых единицах; канвас задаёт её так, чтобы на экране было ~2 точки.
+    /// Gap in world units; updated by the canvas to stay ~2 points on screen.
     private var audioGap: CGFloat = 2
 
-    /// Толщина разделителя между кадрами ленты в мировых единицах.
+    /// Divider thickness between filmstrip tiles, in world units.
     private var hairline: CGFloat = 0.5
 
-    /// Слой клипа лежит в мире и масштабируется зумом — разделители кадров пересчитываем,
-    /// чтобы на экране их толщина не менялась.
+    /// Clip layers live in world space and scale with zoom — recalculate tile dividers
+    /// so their screen thickness stays constant.
     func setScreenScale(_ scale: CGFloat) {
         let newHairline = 0.5 / scale
         guard abs(newHairline - hairline) > 0.00001 else { return }
@@ -398,13 +398,13 @@ final class CanvasItem {
         CATransaction.commit()
     }
 
-    /// Только рамки слоёв (дёшево — вызывается при каждом зуме).
+    /// Update layer frames only (cheap — called on every zoom step).
     private func positionAudioStrip() {
         guard audioBackground.superlayer != nil, state == .ready, audibleRange != nil else { return }
         let strip = audioStripHeight
         let videoBottom = frame.height - strip
         let gap = isAudio ? 0 : min(audioGap, strip * Self.gapShare)
-        audioBackground.isHidden = isAudio // у аудиоклипа фоном служит сам клип
+        audioBackground.isHidden = isAudio // audio clips use the clip layer itself as background
         audioBackground.frame = CGRect(x: 0, y: videoBottom + gap, width: frame.width, height: strip - gap)
         videoBackground.isHidden = isAudio
         videoBackground.frame = CGRect(x: 0, y: 0, width: frame.width, height: videoBottom)
@@ -424,7 +424,7 @@ final class CanvasItem {
             tile.masksToBounds = true
             tile.minificationFilter = .trilinear
             tile.actions = ["contents": NSNull(), "position": NSNull(), "bounds": NSNull(), "borderWidth": NSNull()]
-            // тонкий разделитель между кадрами (толщина постоянная на экране, см. setScreenScale)
+            // Thin divider between frames (constant screen thickness, see setScreenScale).
             tile.borderWidth = hairline
             tile.borderColor = NSColor(white: 0, alpha: 0.35).cgColor
             layer.addSublayer(tile)
@@ -444,15 +444,15 @@ final class CanvasItem {
         CATransaction.commit()
     }
 
-    /// Точная миниатюра или, пока она грузится, ближайшая более ранняя / постер.
+    /// Exact thumbnail, or the nearest earlier cached frame / poster while loading.
     private func image(forKey key: Int64) -> CGImage? {
         if let exact = thumbs[key] { return exact }
         let earlier = thumbs.keys.filter { $0 <= key }.max()
         return earlier.flatMap { thumbs[$0] } ?? poster
     }
 
-    /// Загрузить миниатюры плиток, попадающих в `visible` (мировые координаты),
-    /// ближние к центру — первыми. Плитки вне экрана не декодируются.
+    /// Load thumbnails for tiles intersecting `visible` (world coordinates),
+    /// prioritizing tiles closest to the viewport center. Off-screen tiles are not decoded.
     func requestFilmstrip(visible: CGRect) {
         guard state == .ready, kind == .video, !tiles.isEmpty else { return }
         let tw = tileWidth
@@ -485,7 +485,7 @@ final class CanvasItem {
     private func store(_ thumb: CGImage, for key: Int64) {
         thumbs[key] = thumb
         thumbOrder.append(key)
-        // Вытесняем самые старые невидимые миниатюры.
+        // Evict the oldest off-screen thumbnails.
         var i = 0
         while thumbs.count > Self.thumbBudget, i < thumbOrder.count {
             let old = thumbOrder[i]
@@ -509,22 +509,22 @@ final class CanvasItem {
     }
 }
 
-/// Шкала времени канваса: точки сетки стоят через `secondWidth` мировых единиц,
-/// и расстояние между соседними точками — ровно одна секунда видео.
+/// Canvas time scale: grid dots are spaced `secondWidth` world units apart,
+/// and the distance between adjacent dots is exactly one second of video.
 enum Timeline {
     static let secondWidth: CGFloat = 16
-    /// Высота нового клипа (в точках сетки × secondWidth). Её можно менять за верх/низ клипа.
+    /// Default height of a newly imported clip (grid units × secondWidth). Resizable from top/bottom edges.
     static let defaultClipHeight: CGFloat = secondWidth * 6
     static let minClipHeight: CGFloat = secondWidth
 
     static func width(forSeconds s: Double) -> CGFloat { CGFloat(s) * secondWidth }
     static func seconds(forWidth w: CGFloat) -> Double { Double(w / secondWidth) }
 
-    /// Привязка к ближайшей точке сетки.
+    /// Snap to the nearest grid dot.
     static func snap(_ v: CGFloat) -> CGFloat { (v / secondWidth).rounded() * secondWidth }
     static func snap(_ p: CGPoint) -> CGPoint { CGPoint(x: snap(p.x), y: snap(p.y)) }
 
-    /// Привязка к границе кадра при частоте `fps`.
+    /// Snap to the nearest frame boundary at frame rate `fps`.
     static func snapToFrame(_ x: CGFloat, fps: Double) -> CGFloat {
         let frameWidth = secondWidth / CGFloat(fps)
         return (x / frameWidth).rounded() * frameWidth

@@ -1,24 +1,24 @@
 import AppKit
 
-/// Содержимое поповера настроек канваса (открывается шестерёнкой в заголовке окна).
+/// Content of the canvas settings popover (opened via the gear button in the window titlebar).
 @MainActor
 final class SettingsViewController: NSViewController {
     private let fpsPopup = NSPopUpButton(frame: .zero, pullsDown: false)
-    private let hideNamesCheckbox = NSButton(checkboxWithTitle: "Скрыть названия клипов", target: nil, action: nil)
-    private let showSubtitlesCheckbox = NSButton(checkboxWithTitle: "Показывать субтитры на видео", target: nil, action: nil)
+    private let hideNamesCheckbox = NSButton(checkboxWithTitle: "Hide clip names", target: nil, action: nil)
+    private let showSubtitlesCheckbox = NSButton(checkboxWithTitle: "Show subtitles on video", target: nil, action: nil)
 
-    // Секция Whisper
+    // Whisper section
     private let whisperPopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private let whisperLanguagePopup = NSPopUpButton(frame: .zero, pullsDown: false)
-    private let whisperActionButton = NSButton(title: "Скачать", target: nil, action: nil)
+    private let whisperActionButton = NSButton(title: "Download", target: nil, action: nil)
     private let whisperStatusLabel = NSTextField(labelWithString: "")
     private let whisperProgress = NSProgressIndicator()
 
     override func loadView() {
-        let title = NSTextField(labelWithString: "Настройки канваса")
+        let title = NSTextField(labelWithString: "Canvas Settings")
         title.font = .systemFont(ofSize: 13, weight: .semibold)
 
-        let fpsLabel = NSTextField(labelWithString: "Частота кадров")
+        let fpsLabel = NSTextField(labelWithString: "Frame Rate")
         fpsPopup.addItems(withTitles: FrameRate.all.map { "\($0.title) fps" })
         fpsPopup.target = self
         fpsPopup.action = #selector(fpsChanged)
@@ -33,12 +33,12 @@ final class SettingsViewController: NSViewController {
         showSubtitlesCheckbox.target = self
         showSubtitlesCheckbox.action = #selector(showSubtitlesChanged)
 
-        // Разделитель + блок распознавания речи
+        // Separator + Speech recognition section
         let separator = NSBox()
         separator.boxType = .separator
         separator.translatesAutoresizingMaskIntoConstraints = false
 
-        let whisperTitle = NSTextField(labelWithString: "Распознавание речи (Whisper)")
+        let whisperTitle = NSTextField(labelWithString: "Speech Recognition (Whisper)")
         whisperTitle.font = .systemFont(ofSize: 13, weight: .semibold)
 
         whisperPopup.target = self
@@ -53,7 +53,7 @@ final class SettingsViewController: NSViewController {
         whisperRow.orientation = .horizontal
         whisperRow.spacing = 8
 
-        let langLabel = NSTextField(labelWithString: "Язык по умолчанию")
+        let langLabel = NSTextField(labelWithString: "Default Language")
         whisperLanguagePopup.addItems(withTitles: WhisperLanguage.all.map(\.title))
         whisperLanguagePopup.target = self
         whisperLanguagePopup.action = #selector(whisperLanguageChanged)
@@ -136,23 +136,23 @@ final class SettingsViewController: NSViewController {
             let pct = Int((mgr.downloadProgress * 100).rounded())
             whisperProgress.isHidden = false
             whisperProgress.doubleValue = mgr.downloadProgress
-            whisperActionButton.title = "Скачивание…"
+            whisperActionButton.title = "Downloading…"
             whisperActionButton.isEnabled = false
             let name = WhisperModelSpec.all.first(where: { $0.id == activeDownload })?.title ?? activeDownload
-            whisperStatusLabel.stringValue = "Скачивание \(name): \(pct)% (хранится в Application Support)"
+            whisperStatusLabel.stringValue = "Downloading \(name): \(pct)% (stored in Application Support)"
         } else if mgr.isDownloaded(selected.id) {
             whisperProgress.isHidden = true
-            whisperActionButton.title = "Удалить"
+            whisperActionButton.title = "Delete"
             whisperActionButton.isEnabled = true
-            whisperStatusLabel.stringValue = "Скачана · \(selected.note)"
+            whisperStatusLabel.stringValue = "Downloaded · \(selected.note)"
         } else {
             whisperProgress.isHidden = true
-            whisperActionButton.title = "Скачать"
+            whisperActionButton.title = "Download"
             whisperActionButton.isEnabled = true
             if let err = mgr.lastError {
-                whisperStatusLabel.stringValue = "Ошибка: \(err)"
+                whisperStatusLabel.stringValue = "Error: \(err)"
             } else {
-                whisperStatusLabel.stringValue = "Не скачана · \(selected.note)"
+                whisperStatusLabel.stringValue = "Not downloaded · \(selected.note)"
             }
         }
     }
@@ -198,14 +198,14 @@ final class SettingsViewController: NSViewController {
     }
 }
 
-/// Кнопка-шестерёнка в правой части заголовка окна.
+/// Gear button on the trailing side of the window titlebar.
 @MainActor
 final class SettingsAccessory: NSTitlebarAccessoryViewController {
     private let popover = NSPopover()
     private let button: NSButton
 
     override init(nibName: NSNib.Name?, bundle: Bundle?) {
-        let image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: "Настройки")!
+        let image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: "Settings")!
         button = NSButton(image: image, target: nil, action: nil)
         super.init(nibName: nibName, bundle: bundle)
 
@@ -213,20 +213,20 @@ final class SettingsAccessory: NSTitlebarAccessoryViewController {
         button.imagePosition = .imageOnly
         button.symbolConfiguration = .init(pointSize: 14, weight: .regular)
         button.contentTintColor = .secondaryLabelColor
-        button.toolTip = "Настройки канваса (⌘,)"
+        button.toolTip = "Canvas Settings (⌘,)"
         button.target = self
         button.action = #selector(toggle(_:))
 
         popover.behavior = .transient
         popover.contentViewController = SettingsViewController()
 
-        let previewImage = NSImage(systemSymbolName: "pip", accessibilityDescription: "Плавающее превью")!
+        let previewImage = NSImage(systemSymbolName: "pip", accessibilityDescription: "Floating Preview")!
         let previewButton = NSButton(image: previewImage, target: nil, action: #selector(CanvasView.togglePreview(_:)))
         previewButton.isBordered = false
         previewButton.imagePosition = .imageOnly
         previewButton.symbolConfiguration = .init(pointSize: 14, weight: .regular)
         previewButton.contentTintColor = .secondaryLabelColor
-        previewButton.toolTip = "Плавающее превью (P)"
+        previewButton.toolTip = "Floating Preview (P)"
 
         let container = NSView(frame: NSRect(x: 0, y: 0, width: 68, height: 28))
         previewButton.frame = NSRect(x: 6, y: 2, width: 24, height: 24)

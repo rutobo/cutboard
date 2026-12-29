@@ -4,8 +4,8 @@ import CoreGraphics
 import ImageIO
 import UniformTypeIdentifiers
 
-/// Нативный генератор контакт-листов (сеток миниатюр с таймкодами) для ИИ-зрения.
-/// Работает полностью через AVFoundation + CoreGraphics (0 внешних зависимостей, без ffmpeg).
+/// Native contact-sheet generator (thumbnail grids with burned-in timestamps) for AI vision.
+/// Runs entirely on AVFoundation + CoreGraphics (zero external dependencies, no ffmpeg).
 enum ContactSheetRenderer {
     struct Output {
         let outputPath: String
@@ -28,11 +28,11 @@ enum ContactSheetRenderer {
         let cmDur = try await asset.load(.duration)
         let fileDuration = cmDur.seconds.isFinite ? cmDur.seconds : 0
         guard fileDuration > 0 else {
-            throw MCPError(message: "Не удалось определить длительность видео: \(url.lastPathComponent)")
+            throw MCPError(message: "Could not determine video duration: \(url.lastPathComponent)")
         }
 
         guard let videoTrack = try await asset.loadTracks(withMediaType: .video).first else {
-            throw MCPError(message: "В файле нет видеодорожки: \(url.lastPathComponent)")
+            throw MCPError(message: "No video track found in file: \(url.lastPathComponent)")
         }
         let (natural, transform) = try await videoTrack.load(.naturalSize, .preferredTransform)
         let oriented = CGRect(origin: .zero, size: natural).applying(transform)
@@ -61,7 +61,7 @@ enum ContactSheetRenderer {
             }
         }
         guard !frames.isEmpty else {
-            throw MCPError(message: "Не удалось извлечь кадры из видео: \(url.lastPathComponent)")
+            throw MCPError(message: "Failed to extract frames from video: \(url.lastPathComponent)")
         }
 
         let sheetW = cols * tw
@@ -76,10 +76,10 @@ enum ContactSheetRenderer {
             space: colorSpace,
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         ) else {
-            throw MCPError(message: "Не удалось создать графический контекст для контакт-листа.")
+            throw MCPError(message: "Failed to create graphics context for contact sheet.")
         }
 
-        // Тёмный фон
+        // Dark background
         ctx.setFillColor(CGColor(gray: 0.08, alpha: 1))
         ctx.fill(CGRect(x: 0, y: 0, width: sheetW, height: sheetH))
 
@@ -96,12 +96,12 @@ enum ContactSheetRenderer {
         for (idx, entry) in frames.enumerated() {
             let col = idx % cols
             let row = idx / cols
-            // В CGContext y растёт вверх — рисуем строки сверху вниз.
+            // In CGContext, y grows upward — draw rows from top to bottom.
             let tileX = CGFloat(col * tw)
             let tileY = CGFloat((rows - 1 - row) * th)
             let tileRect = CGRect(x: tileX, y: tileY, width: CGFloat(tw), height: CGFloat(th))
 
-            // Вписываем кадр с сохранением пропорций.
+            // Fit frame while preserving aspect ratio.
             let iw = CGFloat(entry.image.width)
             let ih = CGFloat(entry.image.height)
             let scale = min(tileRect.width / max(iw, 1), tileRect.height / max(ih, 1))
@@ -115,12 +115,12 @@ enum ContactSheetRenderer {
             )
             ctx.draw(entry.image, in: drawRect)
 
-            // Тонкая рамка между плитками.
+            // Thin border between tiles.
             ctx.setStrokeColor(CGColor(gray: 0, alpha: 0.6))
             ctx.setLineWidth(1)
             ctx.stroke(tileRect.insetBy(dx: 0.5, dy: 0.5))
 
-            // Плашка с таймкодом в левом нижнем углу плитки.
+            // Timestamp badge in the bottom-left corner of the tile.
             let label = formatTimestamp(entry.time)
             let textSize = (label as NSString).size(withAttributes: attrs)
             let badgeRect = CGRect(
@@ -139,7 +139,7 @@ enum ContactSheetRenderer {
         NSGraphicsContext.restoreGraphicsState()
 
         guard let sheetImage = ctx.makeImage() else {
-            throw MCPError(message: "Не удалось сформировать изображение контакт-листа.")
+            throw MCPError(message: "Failed to render contact sheet image.")
         }
 
         let destURL: URL
@@ -156,12 +156,12 @@ enum ContactSheetRenderer {
         }
 
         guard let dest = CGImageDestinationCreateWithURL(destURL as CFURL, UTType.jpeg.identifier as CFString, 1, nil) else {
-            throw MCPError(message: "Не удалось создать JPEG-файл: \(destURL.path)")
+            throw MCPError(message: "Failed to create JPEG file: \(destURL.path)")
         }
         let jpegOptions: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: 0.78]
         CGImageDestinationAddImage(dest, sheetImage, jpegOptions as CFDictionary)
         guard CGImageDestinationFinalize(dest) else {
-            throw MCPError(message: "Не удалось записать JPEG-файл: \(destURL.path)")
+            throw MCPError(message: "Failed to write JPEG file: \(destURL.path)")
         }
 
         return Output(

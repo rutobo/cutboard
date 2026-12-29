@@ -1,6 +1,6 @@
 import Foundation
 
-/// Результат разбора FCPXML-файла (экспорт из DaVinci Resolve / Final Cut Pro).
+/// Parsed FCPXML project (exported from DaVinci Resolve / Final Cut Pro).
 struct FCPXMLProject {
     let name: String
     let frameRate: FrameRate?
@@ -11,13 +11,13 @@ struct FCPXMLProject {
 struct FCPXMLClip {
     let url: URL
     let name: String
-    /// Смещение начала клипа на таймлайне (от 0), в секундах.
+    /// Clip start offset on the timeline (from 0), in seconds.
     let offset: Double
-    /// Смещение внутри исходного файла (clip.start - asset.start), в секундах.
+    /// Offset within the source file (`clip.start - asset.start`), in seconds.
     let sourceStart: Double
-    /// Длительность фрагмента на таймлайне, в секундах.
+    /// Clip duration on the timeline, in seconds.
     let duration: Double
-    /// Дорожка: 0 — основная (spine), >0 — над ней, <0 — под ней (аудио/связанные клипы).
+    /// Track lane: 0 = primary spine, >0 = above spine, <0 = below spine (audio/connected clips).
     let lane: Int
     let isAudioOnly: Bool
 }
@@ -42,13 +42,13 @@ enum FCPXMLImporter {
             throw parser.parserError ?? NSError(
                 domain: "Cutboard.FCPXML",
                 code: 1,
-                userInfo: [NSLocalizedDescriptionKey: "Не удалось разобрать FCPXML."]
+                userInfo: [NSLocalizedDescriptionKey: "Failed to parse FCPXML."]
             )
         }
         return delegate.buildProject()
     }
 
-    /// Парсит рациональное время FCPXML: `"0s"`, `"1001/24000s"`, `"12.5s"`.
+    /// Parses FCPXML rational time values: `"0s"`, `"1001/24000s"`, `"12.5s"`.
     static func parseTime(_ raw: String?) -> Double? {
         guard var s = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty else { return nil }
         if s.hasSuffix("s") { s.removeLast() }
@@ -141,7 +141,7 @@ enum FCPXMLImporter {
                    var info = assets[assetID],
                    let src = attr["src"],
                    let url = URL(string: src)?.standardizedFileURL {
-                    // Предпочитаем original-media, но если ещё ничего нет — берём любой.
+                    // Prefer original-media, falling back to any representation if none is set yet.
                     if attr["kind"] == "original-media" || info.url == nil {
                         info.url = url
                         assets[assetID] = info
@@ -177,11 +177,11 @@ enum FCPXMLImporter {
 
                 let timelineStart: Double
                 if let parent = stack.last {
-                    // Связанный клип (внутри другого клипа или gap).
+                    // Connected clip (nested inside another clip or gap).
                     let rel = (explicitOffset ?? parent.parentStart) - parent.parentStart
                     timelineStart = max(0, parent.timelineStart + rel)
                 } else {
-                    // Клип на основной дорожке (spine).
+                    // Clip on the primary storyline (spine).
                     if let off = explicitOffset {
                         timelineStart = max(0, off - sequenceTCStart)
                         spineCursor = timelineStart + duration

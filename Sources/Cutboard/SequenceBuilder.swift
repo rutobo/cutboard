@@ -1,26 +1,26 @@
 import AVFoundation
 
-/// Собирает клипы канваса в одну `AVComposition`, чтобы они играли без пауз.
-/// Файлы не копируются — композиция только ссылается на отрезки.
+/// Assembles canvas clips into a single `AVComposition` for seamless playback.
+/// Media files are never copied — the composition only references time ranges.
 ///
-/// Каждый клип лежит на своей видеодорожке в момент `start`. Если клипы пересекаются
-/// по времени (стоят друг над другом на канвасе), в кадре виден **верхний** (с меньшим `order`),
-/// как верхняя дорожка в классических монтажках. Звук всех клипов смешивается.
+/// Each clip is placed at its `start` offset. When clips overlap in time
+/// (stacked vertically on the canvas), the **topmost** clip (smallest `order`) is visible,
+/// matching upper tracks in traditional NLEs. Audio from all clips is mixed together.
 ///
-/// Клипы с другим разрешением или поворотом вписываются в кадр первого клипа с полями.
+/// Clips with different resolutions or orientations are letterboxed into the first clip's frame.
 @MainActor
 enum SequenceBuilder {
     struct Layer {
         let item: CanvasItem
-        /// Начало клипа от начала композиции, секунды.
+        /// Clip start offset from the beginning of the composition, in seconds.
         let start: Double
-        /// Положение клипа по вертикали на канвасе: меньше — выше — перекрывает остальные.
+        /// Vertical position on the canvas: smaller = higher = overrides clips below.
         let order: CGFloat
     }
 
     struct Result {
         let playerItem: AVPlayerItem
-        /// Для экспорта.
+        /// For export.
         let asset: AVAsset
         let videoComposition: AVVideoComposition?
         let total: Double
@@ -31,7 +31,7 @@ enum SequenceBuilder {
         let track: AVMutableCompositionTrack
         let transform: CGAffineTransform
         let orientedRect: CGRect
-        let start: Int64   // в тиках `timescale`
+        let start: Int64   // in `timescale` ticks
         let end: Int64
         let order: CGFloat
     }
@@ -42,9 +42,9 @@ enum SequenceBuilder {
         let composition = AVMutableComposition()
         var segments: [Segment] = []
 
-        // Упаковка непересекающихся клипов в минимальное число дорожек (interval packing):
-        // последовательный таймлайн из 36–75 клипов занимает 1 видео + 1 аудиодорожку вместо 72–150,
-        // что ускоряет seek и старт воспроизведения в AVPlayer с ~1.5–2.5 с до ~35–150 мс.
+        // Pack non-overlapping clips into the minimum number of tracks (interval packing):
+        // a sequential timeline of 36–75 clips uses 1 video + 1 audio track instead of 72–150,
+        // speeding up AVPlayer seek and playback startup from ~1.5–2.5 s to ~35–150 ms.
         var videoTracks: [(track: AVMutableCompositionTrack, end: Int64)] = []
         var audioTracks: [(track: AVMutableCompositionTrack, end: Int64)] = []
 
@@ -53,7 +53,7 @@ enum SequenceBuilder {
             if let idx = pool.firstIndex(where: { $0.end <= start }) {
                 return (idx, start)
             }
-            // Погрешность округления границ встык (1–2 тика = <=0.03 мс) не должна плодить лишние дорожки.
+            // Rounding jitter on abutting clips (1–2 ticks = <=0.03 ms) should not allocate extra tracks.
             if let idx = pool.firstIndex(where: { $0.end - start <= 2 }) {
                 return (idx, pool[idx].end)
             }
@@ -70,11 +70,11 @@ enum SequenceBuilder {
         for layer in layers.sorted(by: { ($0.start, $0.order) < ($1.start, $1.order) }) {
             let item = layer.item
 
-            // Картинка — только у видеоклипов.
+            // Video track — video clips only.
             if item.kind == .video,
                let source = try? await item.asset.loadTracks(withMediaType: .video).first,
                let (natural, transform) = try? await source.load(.naturalSize, .preferredTransform) {
-                // Клип, начинающийся левее нуля композиции (при экспорте — левее блока Timeline), обрезаем.
+                // Trim clips starting before composition time 0 (or left of the Timeline block on export).
                 var startSec = layer.start, head = 0.0, length = item.duration
                 if startSec < 0 { head = -startSec; length -= head; startSec = 0 }
                 let rawStart = CMTime(seconds: startSec, preferredTimescale: timescale).value
@@ -93,9 +93,9 @@ enum SequenceBuilder {
                 }
             }
 
-            // Звук — привязанный к клипу (своя дорожка видео, подставленная или аудиоклип).
-            // Перекрывающиеся клипы попадают на разные звуковые дорожки и звучат вместе,
-            // последовательные — переиспользуют одну дорожку.
+            // Audio linked to the clip (its own track, merged audio, or an audio clip).
+            // Overlapping clips go onto separate audio tracks and mix together;
+            // sequential clips reuse a single track.
             if let link = item.audio, let audible = item.audibleRange,
                let source = try? await link.asset.loadTracks(withMediaType: .audio).first {
                 var startSec = layer.start + audible.lowerBound
@@ -121,17 +121,17 @@ enum SequenceBuilder {
         let totalValue = max(videoEnd, audioEnd)
         guard totalValue > 0 else { return nil }
 
-        // Только звук (например, одни аудиоклипы) — без видеокомпозиции, превью будет чёрным.
+        // Audio-only sequence (e.g. only audio clips) — no video composition, preview stays black.
         guard let first = segments.first else {
             return Result(playerItem: AVPlayerItem(asset: composition), asset: composition, videoComposition: nil,
                           total: Double(totalValue) / Double(timescale), aspect: 16.0 / 9.0)
         }
 
-        // Кадр последовательности = кадр первого клипа (с учётом поворота).
+        // Sequence frame size = first clip's oriented frame size.
         let renderSize = CGSize(width: abs(first.orientedRect.width), height: abs(first.orientedRect.height))
 
-        // Границы интервалов: все начала и концы клипов. Почти совпадающие (до 2 тиков)
-        // склеиваем, чтобы между соседними клипами не оставалось щелей.
+        // Interval boundaries: all clip starts and ends. Coalesce near-identical edges (<=2 ticks)
+        // so no black gaps appear between abutting clips.
         var bounds: [Int64] = []
         for v in Set([0, totalValue] + segments.flatMap { [$0.start, $0.end] }).sorted() {
             if let last = bounds.last, v - last <= 2 { continue }
@@ -147,7 +147,7 @@ enum SequenceBuilder {
                                                 duration: CMTime(value: b - a, timescale: timescale))
             instruction.backgroundColor = CGColor(gray: 0, alpha: 1)
 
-            // Верхний слой, покрывающий интервал; нет такого — чёрный кадр.
+            // Topmost layer covering this interval; black frame if none.
             let top = segments.filter { $0.start <= mid && mid < $0.end }
                 .min { ($0.order, -Double($0.start)) < ($1.order, -Double($1.start)) }
             if let seg = top {

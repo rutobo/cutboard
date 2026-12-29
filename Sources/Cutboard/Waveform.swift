@@ -1,15 +1,14 @@
 import AVFoundation
 import CoreGraphics
 
-/// Звук, привязанный к клипу. Хранится в координатах клипа:
-/// `zero` — какое время в аудиофайле звучит в момент 0 клипа.
-/// Поэтому при подрезке левого края или razor cut достаточно сдвинуть `zero`,
-/// и звук остаётся синхронным с картинкой.
+/// Audio linked to a clip. Stored in clip coordinates:
+/// `zero` is the timestamp in the audio file that plays at clip time 0.
+/// On left-edge trim or razor cut, shifting `zero` keeps audio in sync with video.
 struct LinkedAudio: Equatable {
     let asset: AVURLAsset
     let url: URL
     var zero: Double
-    /// Отрезок аудиофайла, который вообще можно слышать (секунды файла).
+    /// Audible range of the audio file (in file seconds).
     var rangeStart: Double
     var rangeEnd: Double
 
@@ -20,20 +19,20 @@ struct LinkedAudio: Equatable {
     }
 }
 
-/// Пики громкости аудио для отрисовки волны. Считаются один раз на файл
-/// в фоне (AVAssetReader, 8 кГц моно) и кэшируются: куски одного файла и
-/// отделённое аудио используют одни и те же пики.
+/// Audio amplitude peaks for waveform rendering. Computed once per file
+/// in the background (AVAssetReader, 8 kHz mono) and cached so slices of the
+/// same file and detached audio share the same peaks.
 @MainActor
 final class WaveformCache {
     static let shared = WaveformCache()
-    /// Пиков на секунду.
+    /// Peaks per second.
     nonisolated static let rate: Double = 20
 
     private var peaks: [URL: [Float]] = [:]
     private var waiting: [URL: [() -> Void]] = [:]
-    /// Отдельная ограниченная очередь вне Swift cooperative pool:
-    /// блокирующий `AVAssetReaderOutput.copyNextSampleBuffer()` не должен
-    /// занимать потоки async/await, иначе импорт десятков файлов замирает.
+    /// Dedicated bounded queue outside the Swift cooperative pool:
+    /// blocking `AVAssetReaderOutput.copyNextSampleBuffer()` must not starve
+    /// async/await threads, or importing dozens of files will stall.
     private let workQueue: OperationQueue = {
         let q = OperationQueue()
         q.name = "app.cutboard.waveform"
@@ -44,7 +43,7 @@ final class WaveformCache {
 
     func peaks(for url: URL) -> [Float]? { peaks[url] }
 
-    /// Посчитать пики (если ещё нет) и вызвать `done`, когда они готовы.
+    /// Compute peaks (if not yet cached) and invoke `done` when ready.
     func request(_ url: URL, then done: @escaping () -> Void) {
         if peaks[url] != nil { done(); return }
         if waiting[url] != nil { waiting[url]?.append(done); return }
@@ -111,22 +110,22 @@ final class WaveformCache {
         return reader.status == .failed ? nil : result
     }
 
-    /// Контур волны (зеркально вокруг середины `rect`) для отрезка клипа `local`
-    /// (секунды клипа), где момент 0 клипа = `zero` секунд аудиофайла.
+    /// Waveform contour (mirrored around the vertical center of `rect`) for the clip range `local`
+    /// (clip seconds), where clip time 0 corresponds to `zero` seconds in the audio file.
     static func path(peaks: [Float], zero: Double, local: ClosedRange<Double>, in rect: CGRect) -> CGPath {
         let path = CGMutablePath()
         guard !peaks.isEmpty, rect.height > 0 else { return path }
-        let step = 1.0 / 10.0 // 10 точек на секунду — достаточно для глаза, легко для отрисовки
+        let step = 1.0 / 10.0 // 10 points per second — visually smooth and cheap to draw
         let mid = rect.midY, amp = rect.height / 2 * 0.92
         var top: [CGPoint] = []
         var t = local.lowerBound
         while t <= local.upperBound + 1e-6 {
             let i = Int((zero + t) * rate)
             var p: Float = 0
-            // Пики могут кончиться раньше клипа (звуковая дорожка короче видео) — там тишина.
+            // Peaks may end before the clip (audio track shorter than video) — treat as silence.
             let lo = max(i, 0), hi = min(i + 2, peaks.count)
             if lo < hi { for j in lo..<hi { p = max(p, peaks[j]) } }
-            let h = CGFloat(pow(min(p * 1.15, 1), 0.7)) * amp // немного поднимаем тихие места
+            let h = CGFloat(pow(min(p * 1.15, 1), 0.7)) * amp // gently boost quiet passages
             top.append(CGPoint(x: rect.minX + Timeline.width(forSeconds: t - local.lowerBound), y: mid - max(h, 0.5)))
             t += step
         }

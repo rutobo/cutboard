@@ -9,7 +9,7 @@
 
 ## Repository Language Rule
 
-- **English only for everything pushed to GitHub.** All tracked documentation (`.md` files), skills, commit messages, PR descriptions, and new code comments must be written in English.
+- **English only for everything pushed to GitHub.** All tracked files — documentation (`.md`), UI strings, error messages, code comments, commit messages, and PR descriptions — must be written in English.
 
 ## Build & Tooling
 

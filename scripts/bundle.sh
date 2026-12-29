@@ -1,7 +1,7 @@
 #!/bin/zsh
-# Собирает Cutboard.app из Swift-пакета.
-#   ./scripts/bundle.sh           — release-сборка
-#   ./scripts/bundle.sh debug     — debug-сборка
+# Builds Cutboard.app from the Swift package.
+#   ./scripts/bundle.sh           — release build
+#   ./scripts/bundle.sh debug     — debug build
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -49,4 +49,4 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 PLIST
 
 codesign --force --sign - "$APP" >/dev/null 2>&1 || true
-echo "Готово: $APP"
+echo "Done: $APP"

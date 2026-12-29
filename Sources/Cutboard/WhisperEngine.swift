@@ -5,7 +5,7 @@ extension Notification.Name {
     static let whisperModelsDidChange = Notification.Name("CutboardWhisperModelsDidChange")
 }
 
-/// Описание доступной CoreML-модели WhisperKit, которую пользователь может скачать.
+/// Description of an available CoreML WhisperKit model that the user can download.
 struct WhisperModelSpec: Equatable, Hashable {
     let id: String
     let title: String
@@ -16,61 +16,61 @@ struct WhisperModelSpec: Equatable, Hashable {
         WhisperModelSpec(
             id: "openai_whisper-tiny",
             title: "Tiny",
-            sizeLabel: "~75 МБ",
-            note: "Мгновенная, базовое качество"
+            sizeLabel: "~75 MB",
+            note: "Instant, basic quality"
         ),
         WhisperModelSpec(
             id: "openai_whisper-base",
             title: "Base",
-            sizeLabel: "~145 МБ",
-            note: "Быстрая, простые диалоги"
+            sizeLabel: "~145 MB",
+            note: "Fast, simple dialogue"
         ),
         WhisperModelSpec(
             id: "openai_whisper-small",
             title: "Small",
-            sizeLabel: "~465 МБ",
-            note: "Хороший баланс скорости и точности"
+            sizeLabel: "~465 MB",
+            note: "Good balance of speed and accuracy"
         ),
         WhisperModelSpec(
             id: "openai_whisper-large-v3-v20240930_turbo_632MB",
-            title: "Large v3 Turbo (компактная)",
-            sizeLabel: "~632 МБ",
-            note: "Рекомендуется: высокая точность и скорость"
+            title: "Large v3 Turbo (compact)",
+            sizeLabel: "~632 MB",
+            note: "Recommended: high accuracy and speed"
         ),
         WhisperModelSpec(
             id: "openai_whisper-large-v3_turbo_954MB",
-            title: "Large v3 Turbo (квантованная)",
-            sizeLabel: "~954 МБ",
-            note: "Высокая точность, меньше памяти"
+            title: "Large v3 Turbo (quantized)",
+            sizeLabel: "~954 MB",
+            note: "High accuracy, lower memory usage"
         ),
         WhisperModelSpec(
             id: "openai_whisper-large-v3-v20240930",
             title: "Large v3 Turbo (FP16)",
-            sizeLabel: "~1.5 ГБ",
-            note: "Полная неквантованная модель (максимальная точность)"
+            sizeLabel: "~1.5 GB",
+            note: "Full unquantized model (maximum accuracy)"
         ),
     ]
 
     static let defaultModel = all[3]
 }
 
-/// Язык распознавания речи по умолчанию в настройках Whisper.
+/// Default speech recognition language in Whisper settings.
 struct WhisperLanguage: Equatable, Hashable {
     let code: String
     let title: String
 
     static let all: [WhisperLanguage] = [
-        WhisperLanguage(code: "auto", title: "Автоопределение"),
-        WhisperLanguage(code: "ru", title: "Русский (ru)"),
+        WhisperLanguage(code: "auto", title: "Auto-detect"),
+        WhisperLanguage(code: "ru", title: "Russian (ru)"),
         WhisperLanguage(code: "en", title: "English (en)"),
-        WhisperLanguage(code: "uk", title: "Українська (uk)"),
-        WhisperLanguage(code: "kk", title: "Қазақша (kk)"),
-        WhisperLanguage(code: "es", title: "Español (es)"),
-        WhisperLanguage(code: "de", title: "Deutsch (de)"),
-        WhisperLanguage(code: "fr", title: "Français (fr)"),
-        WhisperLanguage(code: "th", title: "ไทย (th)"),
-        WhisperLanguage(code: "ja", title: "日本語 (ja)"),
-        WhisperLanguage(code: "zh", title: "中文 (zh)"),
+        WhisperLanguage(code: "uk", title: "Ukrainian (uk)"),
+        WhisperLanguage(code: "kk", title: "Kazakh (kk)"),
+        WhisperLanguage(code: "es", title: "Spanish (es)"),
+        WhisperLanguage(code: "de", title: "German (de)"),
+        WhisperLanguage(code: "fr", title: "French (fr)"),
+        WhisperLanguage(code: "th", title: "Thai (th)"),
+        WhisperLanguage(code: "ja", title: "Japanese (ja)"),
+        WhisperLanguage(code: "zh", title: "Chinese (zh)"),
     ]
 
     static let defaultLanguage = all[0]
@@ -89,8 +89,8 @@ struct TranscriptOutput: Codable {
     let segments: [TranscriptSegment]
 }
 
-/// Менеджер локальных моделей WhisperKit и нативного движка транскрипции.
-/// Веса моделей хранятся вне `Cutboard.app` — в `~/Library/Application Support/Cutboard/Models/`.
+/// Manager for local WhisperKit models and the native transcription engine.
+/// Model weights are stored outside `Cutboard.app` in `~/Library/Application Support/Cutboard/Models/`.
 @MainActor
 final class WhisperModelManager {
     static let shared = WhisperModelManager()
@@ -98,7 +98,7 @@ final class WhisperModelManager {
     private let selectedKey = "whisperSelectedModelID"
     private let languageKey = "whisperSelectedLanguage"
 
-    /// Текущая выбранная модель.
+    /// Currently selected model.
     var selectedModelID: String {
         didSet {
             guard selectedModelID != oldValue else { return }
@@ -111,7 +111,7 @@ final class WhisperModelManager {
         }
     }
 
-    /// Язык по умолчанию (`"auto"` или ISO-код вроде `"ru"`, `"en"`).
+    /// Default language (`"auto"` or an ISO code such as `"ru"`, `"en"`).
     var selectedLanguageCode: String {
         didSet {
             guard selectedLanguageCode != oldValue else { return }
@@ -159,14 +159,14 @@ final class WhisperModelManager {
         WhisperLanguage.all.first(where: { $0.code == selectedLanguageCode }) ?? .defaultLanguage
     }
 
-    /// Папка скачанной модели (если есть на диске и содержит AudioEncoder.mlmodelc).
+    /// Local folder of a downloaded model (if present on disk and containing AudioEncoder.mlmodelc).
     func localFolder(for modelID: String) -> URL? {
         let direct = modelsBaseURL
             .appendingPathComponent("models/argmaxinc/whisperkit-coreml", isDirectory: true)
             .appendingPathComponent(modelID, isDirectory: true)
         if hasModelFiles(at: direct) { return direct }
 
-        // На случай, если HubApi сложил под другим подкаталогом внутри modelsBaseURL.
+        // In case HubApi stored the model under a different subdirectory inside modelsBaseURL.
         let fm = FileManager.default
         if let enumerator = fm.enumerator(
             at: modelsBaseURL,
@@ -193,10 +193,10 @@ final class WhisperModelManager {
         localFolder(for: modelID) != nil
     }
 
-    /// Скачать выбранную модель с прогрессом (0...1).
+    /// Download the selected model with progress reporting (0...1).
     func download(modelID: String, onProgress: ((Double) -> Void)? = nil) async throws -> URL {
         guard downloadingModelID == nil else {
-            throw MCPError(message: "Уже идёт скачивание модели \(downloadingModelID ?? "").")
+            throw MCPError(message: "Model \(downloadingModelID ?? "") is already downloading.")
         }
         downloadingModelID = modelID
         downloadProgress = 0
@@ -230,7 +230,7 @@ final class WhisperModelManager {
         }
     }
 
-    /// Удалить скачанную модель с диска.
+    /// Delete a downloaded model from disk.
     func deleteModel(_ modelID: String) throws {
         guard let folder = localFolder(for: modelID) else { return }
         if loadedModelID == modelID {
@@ -241,7 +241,7 @@ final class WhisperModelManager {
         NotificationCenter.default.post(name: .whisperModelsDidChange, object: self)
     }
 
-    /// Транскрибировать медиафайл (или его отрезок `[start, start+duration]`) локальной моделью WhisperKit.
+    /// Transcribe a media file (or its `[start, start+duration]` segment) using a local WhisperKit model.
     func transcribe(
         url: URL,
         start: Double? = nil,
@@ -258,7 +258,7 @@ final class WhisperModelManager {
             folder = try await download(modelID: targetID)
         } else {
             throw MCPError(
-                message: "Модель Whisper '\(targetID)' ещё не скачана. Откройте Настройки (⌘,) в Cutboard и скачайте модель, либо вызовите download_whisper_model."
+                message: "Whisper model '\(targetID)' is not downloaded yet. Open Settings (⌘,) in Cutboard to download a model, or call download_whisper_model."
             )
         }
 
@@ -311,9 +311,9 @@ final class WhisperModelManager {
         let detectedLang = results.first?.language ?? explicitLang ?? "unknown"
 
         let tokenRegex = try? NSRegularExpression(pattern: #"<\|[^|]+\|>"#)
-        // Типичные «галлюцинации» Whisper на тишине и фоновом шуме (артефакты обучающих YouTube/кино-субтитров).
+        // Common Whisper hallucinations on silence and background noise (YouTube/movie subtitle artifacts; Russian phrases Unicode-escaped).
         let hallucinationRegex = try? NSRegularExpression(
-            pattern: #"(субтитр|субт[а-яё]+|субрик[а-яё]*|редактор\s+субтитр|продолжение\s+следует|спасибо\s+за\s+просмотр|dimatorzok|amara\.org|subtitles\s+by|thank\s+you\s+for\s+watching|^\W*$)"#,
+            pattern: "(\u{0441}\u{0443}\u{0431}\u{0442}\u{0438}\u{0442}\u{0440}|\u{0441}\u{0443}\u{0431}\u{0442}[\u{0430}-\u{044F}\u{0451}]+|\u{0441}\u{0443}\u{0431}\u{0440}\u{0438}\u{043A}[\u{0430}-\u{044F}\u{0451}]*|\u{0440}\u{0435}\u{0434}\u{0430}\u{043A}\u{0442}\u{043E}\u{0440}\\s+\u{0441}\u{0443}\u{0431}\u{0442}\u{0438}\u{0442}\u{0440}|\u{043F}\u{0440}\u{043E}\u{0434}\u{043E}\u{043B}\u{0436}\u{0435}\u{043D}\u{0438}\u{0435}\\s+\u{0441}\u{043B}\u{0435}\u{0434}\u{0443}\u{0435}\u{0442}|\u{0441}\u{043F}\u{0430}\u{0441}\u{0438}\u{0431}\u{043E}\\s+\u{0437}\u{0430}\\s+\u{043F}\u{0440}\u{043E}\u{0441}\u{043C}\u{043E}\u{0442}\u{0440}|dimatorzok|amara\\.org|subtitles\\s+by|thank\\s+you\\s+for\\s+watching|^\\W*$)",
             options: [.caseInsensitive]
         )
         func clean(_ text: String) -> String {
@@ -329,8 +329,8 @@ final class WhisperModelManager {
         var segments: [TranscriptSegment] = []
         for res in results {
             for seg in res.segments {
-                // В WhisperKit `noSpeechProb` считается на всё 30-секундное окно, поэтому не отсекаем
-                // тихие реплики по нему — убираем только зацикливание и фантомные титры-галлюцинации.
+                // WhisperKit computes `noSpeechProb` across the entire 30-second window, so avoid dropping
+                // quiet utterances based on it — only filter out looping segments and phantom subtitle hallucinations.
                 if seg.compressionRatio >= 2.4 {
                     continue
                 }

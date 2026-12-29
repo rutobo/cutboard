@@ -1,18 +1,18 @@
 import AppKit
 import AVFoundation
 
-/// Мини-проигрыватель, который висит над курсором при наведении на видео.
-/// Один на весь канвас — в любой момент декодируется только один поток.
-/// Горизонтальная позиция курсора на клипе = позиция во времени (hover-scrub).
-/// Показывается только кадр под курсором — воспроизведения нет.
+/// Mini player overlay for scrubbing and playing clips on the canvas.
+/// Single shared instance across the canvas — only one stream decodes at a time.
+/// Horizontal cursor position over a clip maps to time (hover-scrub).
+/// Shows the frame under the cursor without playing.
 @MainActor
 final class MiniPlayer {
     let layer = CALayer()
 
-    /// Общий плеер: к нему же подключается плавающее превью (один декодер на всё).
+    /// Shared player: the floating preview attaches to this same instance (single decoder).
     let player = AVPlayer()
 
-    /// Показывать ли плеер (всегда виден, кроме режима плавающего превью `PreviewPanel`).
+    /// Whether to show the overlay player (always visible except when the floating `PreviewPanel` is open).
     var showsOverlay = true {
         didSet {
             setOverlayHidden(!showsOverlay)
@@ -21,17 +21,17 @@ final class MiniPlayer {
             }
         }
     }
-    /// Вызывается при смене клипа (для заголовка и пропорций превью).
+    /// Called when the attached clip changes (updates preview title and aspect ratio).
     var onAttach: ((CanvasItem) -> Void)?
-    /// Вызывается при смене показанного времени: (время внутри клипа, длительность клипа).
+    /// Called when the displayed time changes: (local time within clip, clip duration).
     var onTime: ((Double, Double) -> Void)?
 
-    /// Как подписывать время: клип может быть частью цепочки встык, и тогда
-    /// таймкод считается от начала цепочки. offset — где начинается клип в цепочке,
-    /// total — длительность всей цепочки (0 — только сам клип).
+    /// Timecode display parameters: when a clip is part of an end-to-end chain,
+    /// timecode is measured from the start of the chain. `displayOffset` is the clip's
+    /// start in the chain; `displayTotal` is the chain's total duration (0 = clip only).
     var displayOffset: Double = 0
     var displayTotal: Double = 0
-    /// Своя подпись вместо таймкода (например, при подрезке: «Начало 0:03:12»).
+    /// Custom label replacing the timecode (e.g. during trim: "Start 0:03:12").
     var labelOverride: String?
     private var lastShownSource: Double = -1
     private var lastDisplayedTime: Double = 0
@@ -42,12 +42,12 @@ final class MiniPlayer {
     private(set) var currentName: String?
     private var isActive = false
 
-    /// Идёт воспроизведение (пробел). Пока играет — наведение не перематывает плеер.
+    /// Playback is active (Spacebar). Hovering does not scrub while playing.
     private(set) var isPlaying = false {
         didSet { if isPlaying != oldValue { updatePlayPauseIcon() } }
     }
     private var playAfterSeek = false
-    /// Клип доиграл до конца.
+    /// Clip reached the end of playback.
     var onPlaybackEnded: (() -> Void)?
     private var endObserver: NSObjectProtocol?
     private let content = CALayer()
@@ -62,14 +62,14 @@ final class MiniPlayer {
     private let playPauseIcon = CALayer()
     private let playPauseSize: CGFloat = 52
     private(set) var isHovered = false
-    /// Зафиксированное положение вьюпорта (экранные координаты); задаётся при первом показе
-    /// и обновляется, когда пользователь перетаскивает вьюпорт мышью.
+    /// Pinned viewport origin (screen coordinates); initialized on first display
+    /// and updated when the user drags the viewport with the mouse.
     private var pinnedOrigin: CGPoint?
     private var lastBounds: CGRect = .zero
 
     private var itemID: UUID?
     private var duration: Double = 0
-    /// Начало клипа внутри файла (после razor cut это не ноль).
+    /// Clip start offset within the source file (non-zero after a razor cut).
     private var sourceStart: Double = 0
     private var aspect: CGFloat = 16.0 / 9.0
     private var lastRequestedTime: Double = -1
@@ -269,7 +269,7 @@ final class MiniPlayer {
             .withSymbolConfiguration(cfg) {
             playPauseIcon.contents = img
         }
-        // Визуальный сдвиг треугольника Play чуть вправо, чтобы выглядел по центру круга.
+        // Visually nudge the Play triangle slightly right so it looks centered in the circle.
         let iconSize: CGFloat = 22
         let offsetX: CGFloat = isPlaying ? 0 : 2
         playPauseIcon.frame = CGRect(
@@ -280,7 +280,7 @@ final class MiniPlayer {
         )
     }
 
-    /// Показать кадр внутри уже собранной композиции (не выбрасывая её из `AVPlayer`).
+    /// Display a frame inside an already-built composition (without replacing it in `AVPlayer`).
     func scrubSequence(_ playerItem: AVPlayerItem, to time: Double, total: Double, aspect: CGFloat, bounds: CGRect) {
         let reusing = (player.currentItem === playerItem)
         itemID = nil
@@ -316,9 +316,9 @@ final class MiniPlayer {
     }
 
     /// - Parameters:
-    ///   - fraction: позиция курсора по ширине клипа, 0...1
-    ///   - cursor: курсор в координатах вида
-    ///   - bounds: границы вида (чтобы плеер не уезжал за край)
+    ///   - fraction: cursor position across the clip width, 0...1
+    ///   - cursor: cursor position in view coordinates
+    ///   - bounds: view bounds (keeps the player inside the window)
     func show(item: CanvasItem, fraction: Double, cursor: CGPoint, bounds: CGRect) {
         if itemID != item.id { attach(item) }
 
@@ -332,11 +332,11 @@ final class MiniPlayer {
             CATransaction.commit()
         }
 
-        // Время квантуется по частоте кадров проекта: показываем кадр, в который попал курсор.
+        // Quantize time to the project frame rate: show the exact frame under the cursor.
         let rate = ProjectSettings.shared.frameRate
         let lastFrame = rate.quantize(max(0, duration - 1 / rate.fps))
         let target = min(rate.quantize(fraction * duration), lastFrame)
-        // Сикаем только при смене кадра; вертикальное движение ничего не меняет.
+        // Seek only when the frame changes; vertical cursor movement does nothing.
         if abs(target - lastRequestedTime) > 1e-6 {
             lastRequestedTime = target
             updateProgress(target)
@@ -344,9 +344,9 @@ final class MiniPlayer {
         }
     }
 
-    /// Показать кадр файла в момент `sourceTime` (абсолютное время в файле) —
-    /// для подрезки, когда границы клипа меняются на ходу.
-    /// `displayOffset`/`displayTotal` — как подписать время (например, от начала таймлайна).
+    /// Show the file frame at `sourceTime` (absolute time in the source file) —
+    /// used while trimming when clip boundaries change dynamically.
+    /// `displayOffset`/`displayTotal` control the timecode label (e.g. relative to timeline start).
     func showFrame(item: CanvasItem, sourceTime: Double, cursor: CGPoint, bounds: CGRect,
                    displayOffset offsetForLabel: Double = 0, displayTotal totalForLabel: Double = 0) {
         if itemID != item.id { attach(item); lastShownSource = -1 }
@@ -371,7 +371,7 @@ final class MiniPlayer {
         }
     }
 
-    /// Курсор ушёл с клипа. Вьюпорт остаётся видимым на своём месте.
+    /// Cursor left the clip. Viewport remains visible in place.
     func hide() {
         guard !isPlaying else { return }
         isActive = false
@@ -382,8 +382,8 @@ final class MiniPlayer {
 
     // MARK: - Playback
 
-    /// Играть собранную цепочку клипов (см. `SequenceBuilder`) со звуком с момента `time`
-    /// (время от начала цепочки). `onTime` во время игры сообщает время цепочки.
+    /// Play a built clip sequence (see `SequenceBuilder`) with audio starting at `time`
+    /// (relative to sequence start). `onTime` reports sequence time during playback.
     func playSequence(_ playerItem: AVPlayerItem, name: String, total: Double,
                       aspect: CGFloat, hasVideo: Bool, from time: Double) {
         stop()
@@ -396,7 +396,7 @@ final class MiniPlayer {
         let alreadySeekingToTarget = reusingSameItem && wasSeeking
             && abs(time - lastRequestedTime) <= 1e-3
 
-        itemID = nil // наведение потом подключит свой клип заново
+        itemID = nil // subsequent hover will reattach its clip
         duration = total
         sourceStart = 0
         displayOffset = 0
@@ -431,7 +431,7 @@ final class MiniPlayer {
             playAfterSeek = false
             player.playImmediately(atRate: 1.0)
         } else if alreadySeekingToTarget {
-            // Не отменяем уже идущий seek к этой же точке — запустим play сразу по его завершению.
+            // Keep the in-flight seek to this same target — start playback as soon as it finishes.
             playAfterSeek = true
             if !isSeeking { performSeek() }
         } else {
@@ -480,12 +480,12 @@ final class MiniPlayer {
         CATransaction.commit()
     }
 
-    /// Отцепить текущий клип, какой бы он ни был (после undo/redo отрезки могли измениться).
+    /// Detach whichever clip is currently loaded (segments may have changed after undo/redo).
     func detachAll() {
         if let id = itemID { detach(itemID: id) } else { stop() }
     }
 
-    /// Сбросить плеер, если удалили клип, который в нём открыт.
+    /// Reset the player if the currently open clip was deleted.
     func detach(itemID id: UUID) {
         guard itemID == id else { return }
         stop()
@@ -512,9 +512,9 @@ final class MiniPlayer {
         pendingSeek = nil
 
         let playerItem = AVPlayerItem(asset: item.asset)
-        // Короткий буфер вперёд: нам не нужно держать в памяти много секунд.
+        // Short forward buffer: no need to hold many seconds in memory.
         playerItem.preferredForwardBufferDuration = 2
-        // Воспроизведение заканчивается на конце клипа, а не файла.
+        // End playback at the clip's end rather than the source file's end.
         playerItem.forwardPlaybackEndTime = CMTime(seconds: item.sourceStart + item.duration,
                                                    preferredTimescale: 600)
         observeStatus(of: playerItem)
@@ -570,7 +570,7 @@ final class MiniPlayer {
         updateBar(time: lastDisplayedTime)
     }
 
-    /// Время внутри клипа.
+    /// Local time within the clip.
     private var localTime: Double {
         let t = player.currentTime().seconds
         return t.isFinite ? t - sourceStart : 0
@@ -605,8 +605,8 @@ final class MiniPlayer {
                                width: barBackground.frame.width * f, height: 3)
     }
 
-    /// «Догоняющий» сик (Apple QA1820): пока идёт один сик, новые не ставим в
-    /// очередь, а запоминаем последний — так скраббинг не захлёбывается.
+    /// Catch-up seek (Apple QA1820): while a seek is in flight, coalesce new requests
+    /// by keeping only the latest target so scrubbing stays responsive.
     private func seek(to time: CMTime) {
         pendingSeek = time
         if !isSeeking { performSeek() }

@@ -1,10 +1,10 @@
 import AppKit
 import AVFoundation
 
-/// Плавающее окно превью: показывает кадр под курсором на канвасе.
-/// Его можно таскать за любое место и растягивать — пропорции окна
-/// всегда совпадают с пропорциями текущего клипа (`contentAspectRatio`).
-/// Окно никогда не становится ключевым, чтобы канвас не терял наведение.
+/// Floating preview window: displays the frame under the cursor on the canvas.
+/// Can be dragged from anywhere and resized — window aspect ratio always matches
+/// the current clip (`contentAspectRatio`).
+/// Never becomes key window so the canvas retains hover tracking.
 @MainActor
 final class PreviewPanel: NSPanel {
     private let videoView: PreviewVideoView
@@ -16,7 +16,7 @@ final class PreviewPanel: NSPanel {
                    styleMask: [.titled, .closable, .resizable, .utilityWindow,
                                .fullSizeContentView, .nonactivatingPanel],
                    backing: .buffered, defer: false)
-        title = "Превью"
+        title = "Preview"
         titlebarAppearsTransparent = true
         isFloatingPanel = true
         level = .floating
@@ -35,7 +35,7 @@ final class PreviewPanel: NSPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
 
-    /// Подогнать пропорции под клип, сохранив ширину окна.
+    /// Match aspect ratio to the clip while preserving window width.
     func setAspect(_ a: CGFloat) {
         guard a > 0, abs(a - aspect) > 0.001 else { return }
         aspect = a
@@ -43,12 +43,12 @@ final class PreviewPanel: NSPanel {
         let w = contentRect(forFrameRect: frame).width
         let oldTop = frame.maxY
         setContentSize(NSSize(width: w, height: (w / a).rounded()))
-        setFrameTopLeftPoint(NSPoint(x: frame.minX, y: oldTop)) // растём вниз, верх на месте
+        setFrameTopLeftPoint(NSPoint(x: frame.minX, y: oldTop)) // grow downward, keep top edge fixed
     }
 
-    /// - Parameter text: своя подпись вместо таймкода (например, при подрезке).
+    /// - Parameter text: custom label replacing the timecode (e.g. while trimming).
     func show(name: String?, time: Double, duration: Double, text: String? = nil) {
-        title = name ?? "Превью"
+        title = name ?? "Preview"
         videoView.update(time: time, duration: duration, text: text)
     }
 
@@ -57,7 +57,7 @@ final class PreviewPanel: NSPanel {
     }
 }
 
-/// Видео + таймкод + полоса прогресса + субтитры.
+/// Video + timecode + progress bar + subtitles.
 @MainActor
 private final class PreviewVideoView: NSView {
     private let playerLayer: AVPlayerLayer

@@ -2,14 +2,14 @@ import AppKit
 import AVFoundation
 import UniformTypeIdentifiers
 
-/// Бесконечный канвас в духе Figma.
+/// Infinite canvas in the style of Figma.
 ///
-/// Координаты: «мир» (где лежат клипы) и «экран» (точки вида, y вниз).
+/// Coordinates: "world" (where clips live) and "screen" (view points, y pointing down).
 ///     screen = world * scale + offset
-/// Весь контент живёт в `worldLayer`, камера — это один `sublayerTransform`,
-/// поэтому зум/пан не зависят от количества объектов.
-/// UI, который не должен масштабироваться (подписи, рамки выделения, мини-плеер),
-/// лежит в `overlayLayer` в экранных координатах.
+/// All content lives in `worldLayer`, and the camera is a single `sublayerTransform`,
+/// so zoom/pan performance does not depend on the number of objects.
+/// UI that should not scale (labels, selection frames, mini-player)
+/// lives in `overlayLayer` in screen coordinates.
 @MainActor
 final class CanvasView: NSView {
 
@@ -34,23 +34,23 @@ final class CanvasView: NSView {
     private let zoomBadge = CATextLayer()
     private let hintLayer = CATextLayer()
     private let dropHighlight = CALayer()
-    /// Вертикальная линия, показывающая, к краю какого клипа мы прилипли.
+    /// Vertical line showing which clip edge we snapped to.
     private let snapGuide = CAShapeLayer()
-    /// Радиус «магнита» к краям других клипов, в экранных точках.
+    /// Snap radius to other clip edges, in screen points.
     private let clipSnapDistance: CGFloat = 10
     private var infoPopover: NSPopover?
     private var previewPanel: PreviewPanel?
     private var currentProjectURL: URL?
 
-    /// Закреплённая жёлтая линия (плейхед): клип и время в нём.
+    /// Pinned yellow line (playhead): clip and time within it.
     private var playhead: (itemID: UUID, time: Double)?
     private let playheadLine = CALayer()
     private let hoverLine = CALayer()
-    /// Пробел зажимали, чтобы двигать канвас, — тогда отпускание не запускает воспроизведение.
+    /// Space was held to pan the canvas — releasing it will not toggle playback.
     private var spaceUsedForPan = false
-    /// Цепочка, которая сейчас играет, и задача сборки композиции.
+    /// Currently playing clip chain and the composition build task.
     private var playingChain: [CanvasItem] = []
-    /// Левый край (мир) начала играющей композиции — от него идёт время воспроизведения.
+    /// Left edge (world) of the playing composition — playback time starts here.
     private var playingOriginX: CGFloat = 0
     private var playbackTask: Task<Void, Never>?
     private var warmSequenceTask: Task<Void, Never>?
@@ -69,8 +69,8 @@ final class CanvasView: NSView {
         let key: [SequenceClipKey]
         let result: SequenceBuilder.Result
     }
-    /// Кэш одной текущей композиции, чтобы повторный Play/Pause и прыжки по шкале
-    /// работали мгновенно без пересборки `AVMutableComposition`.
+    /// Cache of a single current composition so repeated Play/Pause and timeline scrubbing
+    /// work instantaneously without rebuilding `AVMutableComposition`.
     private var cachedSequence: CachedSequence?
     private let miniPlayer = MiniPlayer()
 
@@ -81,18 +81,18 @@ final class CanvasView: NSView {
         case pan(last: CGPoint)
         case move(startWorld: CGPoint, origins: [UUID: CGPoint])
         case resize(itemID: UUID, edge: Edge)
-        /// Подрезка за левый/правый край (как в классических монтажках).
+        /// Trimming from the left/right edge (as in classic NLEs).
         case trim(TrimState)
-        /// Рамка выделения от точки `start` (экран); `base` — что было выделено до неё (Shift).
-        /// `limit` — выделять только эти клипы (рамка внутри открытой группы).
+        /// Selection marquee starting at `start` (screen); `base` is what was selected before (Shift).
+        /// `limit` restricts selection to these clips (marquee inside an open group).
         case marquee(start: CGPoint, base: Set<UUID>, limit: Set<UUID>?)
-        /// Перетаскивание зафиксированного вьюпорта превью.
+        /// Dragging the pinned preview viewport.
         case miniPlayer(offset: CGSize)
-        /// Перетаскивание плейхеда по чёрной шкале timeline.
+        /// Dragging the playhead along the black timeline ruler.
         case scrubRuler(TimelineRuler)
     }
 
-    /// Группа клипов («зона»): двигается и выделяется целиком.
+    /// A group of clips ("zone"): moves and selects as a single unit.
     private struct CanvasGroup: Equatable {
         let id = UUID()
         var name: String
@@ -109,11 +109,11 @@ final class CanvasView: NSView {
         let frame: CGRect
         let sourceStart: Double
         let duration: Double
-        /// Клип ещё грузился — длительность и ширину не восстанавливаем, их задаст загрузка.
+        /// Clip was still loading — do not restore duration/width; loading will set them.
         let ready: Bool
-        /// Название блока Timeline (у клипов пусто).
+        /// Name of a Timeline block (empty for clips).
         let title: String
-        /// Звук клипа (отделён, подставлен, свой).
+        /// Clip audio state (detached, replaced, or original).
         let audio: LinkedAudio?
     }
     private struct Snapshot: Equatable {
@@ -121,45 +121,45 @@ final class CanvasView: NSView {
         let groups: [CanvasGroup]
         let groupCounter: Int
     }
-    /// Все когда-либо созданные клипы: удалённый клип возвращается тем же объектом
-    /// (с его слоями и загруженными кадрами).
+    /// Every clip ever created: a deleted clip is restored as the same object
+    /// (preserving its layers and loaded frames).
     private var registry: [UUID: CanvasItem] = [:]
-    /// Состояние до начала перетаскивания (перемещение, высота, подрезка).
+    /// State before a drag began (move, resize height, trim).
     private var dragSnapshot: (snapshot: Snapshot, name: String)?
-    /// Открытая для редактирования группа (двойной клик). Только внутри неё клипы
-    /// можно выделять по одному, двигать по отдельности, тянуть по высоте и резать.
+    /// Group currently open for editing (double-click). Only inside it can clips
+    /// be selected individually, moved separately, resized vertically, and split.
     private var editingGroupID: UUID?
     private var groupHeaders: [UUID: GroupHeader] = [:]
     private let editingOutline = CAShapeLayer()
     private let marqueeLayer = CAShapeLayer()
-    /// Раскладка по вертикали над клипом (экранные точки), сверху вниз: шкала, заголовок группы, клип.
+    /// Vertical layout above a clip (screen points), top to bottom: ruler, group header, clip.
     private let rulerHeight: CGFloat = 18
     private let rulerGap: CGFloat = 3
     private let groupHeaderHeight: CGFloat = 20
     private let groupHeaderGap: CGFloat = 4
-    /// Предел, до которого растёт шкала дорожки timeline при отдалении.
-    /// Предел, до которого растёт шкала дорожки timeline при отдалении: 3 секунды сетки по вертикали.
+    /// Maximum height the timeline track ruler grows to when zooming out.
+    /// Maximum height the timeline track ruler grows to when zooming out: 3 grid seconds vertically.
     private let timelineRulerMaxSeconds: CGFloat = 3
-    /// Отступ рамки группы от её клипов, в экранных точках.
+    /// Padding between a group frame and its clips, in screen points.
     private let groupPadding: CGFloat = 16
     private enum Edge {
         case top, bottom, left, right
         var isTrim: Bool { self == .left || self == .right }
     }
-    /// Состояние клипа на момент начала подрезки и пределы, куда можно тянуть.
+    /// Clip state when trimming starts and the bounds it can be dragged to.
     private struct TrimState {
         let itemID: UUID
         let edge: Edge
         let sourceStart: Double
         let duration: Double
         let minX: CGFloat
-        /// Конец соседнего клипа слева / начало соседа справа на той же дорожке.
+        /// End of the neighboring clip on the left / start of the neighbor on the right on the same track.
         let prevLimit: CGFloat
         let nextLimit: CGFloat
     }
-    /// Край клипа под курсором — за него можно тянуть высоту.
+    /// Clip edge under the cursor — can be dragged to adjust height.
     private var hoveredEdge: (id: UUID, edge: Edge)?
-    /// Насколько близко к краю (в экранных точках) включается растягивание.
+    /// How close to an edge (in screen points) resizing/trimming activates.
     private let edgeTolerance: CGFloat = 5
     private var drag: Drag = .none
     private var spaceHeld = false
@@ -167,8 +167,8 @@ final class CanvasView: NSView {
     private var didInitialCenter = false
 
     private let accent = NSColor(calibratedRed: 0.05, green: 0.6, blue: 1, alpha: 1)
-    /// Один радиус скругления для всех объектов — клипов, блока Timeline, рамок, плашек.
-    /// Задан в экранных точках, поэтому при зуме не меняется (как в Figma).
+    /// Single corner radius for all objects — clips, Timeline blocks, frames, badges.
+    /// Defined in screen points so it stays constant while zooming (like in Figma).
     private let objectCornerRadius: CGFloat = 8
     private let background = NSColor(calibratedWhite: 0.118, alpha: 1)
     private let dotColor = NSColor(calibratedWhite: 1, alpha: 0.16)
@@ -203,7 +203,7 @@ final class CanvasView: NSView {
         }
         miniPlayer.onTime = { [weak self] time, duration in
             guard let self else { return }
-            // Во время игры time — время композиции: находим верхний клип в этот момент и место в нём.
+            // During playback, time is composition time: find the topmost clip at this moment and its local time.
             if miniPlayer.isPlaying, let (item, local) = locate(compositionTime: time) {
                 playhead = (item.id, local)
                 updatePlayheadLines()
@@ -254,7 +254,7 @@ final class CanvasView: NSView {
         snapGuide.actions = ["path": NSNull(), "hidden": NSNull()]
         overlayLayer.addSublayer(snapGuide)
 
-        // Пунктир вокруг клипов группы, открытой для редактирования (нейтральный, не синий).
+        // Dashed outline around clips of the group open for editing (neutral, not blue).
         editingOutline.fillColor = nil
         editingOutline.strokeColor = NSColor(white: 1, alpha: 0.3).cgColor
         editingOutline.lineWidth = 1
@@ -284,7 +284,7 @@ final class CanvasView: NSView {
         zoomBadge.alignmentMode = .center
         overlayLayer.addSublayer(zoomBadge)
 
-        hintLayer.string = "Перетащите видео или аудио сюда или вставьте ⌘V"
+        hintLayer.string = "Drop video or audio here, or paste with ⌘V"
         hintLayer.fontSize = 15
         hintLayer.font = NSFont.systemFont(ofSize: 15, weight: .regular)
         hintLayer.foregroundColor = NSColor(white: 1, alpha: 0.35).cgColor
@@ -297,7 +297,7 @@ final class CanvasView: NSView {
         dropHighlight.isHidden = true
         overlayLayer.addSublayer(dropHighlight)
 
-        overlayLayer.addSublayer(miniPlayer.layer) // всегда поверх всего
+        overlayLayer.addSublayer(miniPlayer.layer) // always on top
 
         for l in [worldLayer, overlayLayer, zoomBadge, hintLayer, dropHighlight] {
             l.actions = ["position": NSNull(), "bounds": NSNull(), "sublayerTransform": NSNull(),
@@ -332,16 +332,16 @@ final class CanvasView: NSView {
         miniPlayer.setContentsScale(s)
     }
 
-    /// Точечная сетка — это шкала времени: соседние точки отстоят ровно на одну секунду
-    /// (`Timeline.secondWidth` мировых единиц) и привязаны к миру, а не к экрану.
-    /// При сильном отдалении точки плавно гаснут, чтобы не слиться в сплошной фон.
+    /// Dot grid acts as a time scale: adjacent dots are spaced exactly one second apart
+    /// (`Timeline.secondWidth` world units) and anchored to world space, not screen space.
+    /// When zoomed far out, dots fade smoothly so they do not merge into a solid fill.
     override func draw(_ dirtyRect: NSRect) {
         background.setFill()
         dirtyRect.fill()
 
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
         drawDots(in: ctx, dirtyRect: dirtyRect)
-        // Шкалы — даже когда точки уже не видны: шкала timeline нужна и при сильном отдалении.
+        // Rulers still draw even when dots are hidden: the timeline ruler is needed when zoomed far out.
         drawRulers(in: ctx, dirtyRect: dirtyRect)
     }
 
@@ -372,8 +372,8 @@ final class CanvasView: NSView {
 
     // MARK: - Time ruler under clips
 
-    /// Клипы, у которых сейчас показывается шкала: под курсором, играющие
-    /// и те, которые двигают / тянут за край. Шкала целой цепочки — если в ней есть такой клип.
+    /// Clips whose ruler is currently shown: hovered, playing,
+    /// and being moved/trimmed. The whole chain gets a ruler if any clip in it qualifies.
     private func rulerActiveIDs() -> Set<UUID> {
         var ids = Set(playingChain.map(\.id))
         if let id = hoveredID { ids.insert(id) }
@@ -386,27 +386,27 @@ final class CanvasView: NSView {
         return ids
     }
 
-    /// Мини-шкала времени под клипом — только при наведении и во время воспроизведения.
-    /// Рисуется в экранных координатах
-    /// (чёткие линии и текст при любом зуме) и только для видимой части клипа.
-    /// Секунды подписываются с шагом, который помещается по ширине;
-    /// при достаточном приближении появляются деления по кадрам проекта.
-    /// Шкала дорожки, прикреплённой к блоку Timeline: видна всегда, время 0 — правый край блока.
+    /// Mini time ruler under/above a clip — shown only on hover and during playback.
+    /// Drawn in screen coordinates
+    /// (crisp lines and text at any zoom) and only for the visible portion of the clip.
+    /// Seconds are labeled at the finest step that fits without overlapping;
+    /// when zoomed in enough, project frame ticks appear.
+    /// The ruler of a track attached to a Timeline block is always visible, with time 0 at the block's right edge.
     private struct TimelineRuler {
         let clips: [CanvasItem]
-        let rect: CGRect      // экранные координаты
+        let rect: CGRect      // screen coordinates
         let duration: Double
-        /// Во сколько раз шкала выше обычной (растёт при отдалении).
+        /// How many times taller than normal the ruler is (grows when zooming out).
         let k: CGFloat
     }
 
-    /// Высота шкалы timeline: обычная при 100% и ближе, при отдалении растёт до предела.
+    /// Timeline ruler height: normal at 100% and closer, grows up to the cap when zooming out.
     private var timelineRulerHeight: CGFloat {
         min(max(rulerHeight, rulerHeight / scale), timelineRulerMaxSeconds * Timeline.secondWidth * scale)
     }
 
-    /// Шкала дорожки timeline — над самым верхним клипом дорожки, а верх блока тянется
-    /// вровень с её верхом (см. `syncTimelineBlocks`).
+    /// Timeline track ruler sits above the topmost clip of the track, and the block top extends
+    /// flush with its top (see `syncTimelineBlocks`).
     private func timelineRulers() -> [TimelineRuler] {
         let h = timelineRulerHeight
         var result: [TimelineRuler] = []
@@ -422,9 +422,9 @@ final class CanvasView: NSView {
         return result
     }
 
-    /// Подогнать блоки Timeline под прикреплённые дорожки: рамка — от верха самого верхнего клипа
-    /// до низа самого нижнего, а сверху блок визуально продолжается на высоту шкалы (в экранных точках),
-    /// поэтому его верх всегда вровень со шкалой. Пустой блок возвращается к обычной высоте.
+    /// Fit Timeline blocks to their attached tracks: frame spans from the top of the highest clip
+    /// to the bottom of the lowest, and visually extends upward by the ruler height (in screen points)
+    /// so its top is always flush with the ruler. An empty block returns to its default height.
     private func syncTimelineBlocks() {
         let rulerBand = (timelineRulerHeight + 2) / scale
         for block in items where block.isTimeline {
@@ -444,14 +444,14 @@ final class CanvasView: NSView {
         }
     }
 
-    /// Часть блока, к которой прилипают клипы (без визуального продолжения под шкалу).
+    /// Working portion of the block that clips snap to (excluding the visual extension for the ruler).
     private func timelineContentRect(_ block: CanvasItem) -> CGRect { block.frame }
 
-    /// Мини-шкалы времени над клипами. Рисуются в экранных координатах (чёткие при любом зуме),
-    /// только для видимой части. Какие шкалы видны:
-    /// - дорожки, прикреплённые к блоку Timeline, — всегда (при отдалении шкала выше);
-    /// - общая шкала открытой для редактирования группы — всё время редактирования;
-    /// - цепочки клипов встык — при наведении, воспроизведении, перетаскивании.
+    /// Mini time rulers above clips. Drawn in screen coordinates (crisp at any zoom),
+    /// only for the visible portion. Which rulers are visible:
+    /// - tracks attached to a Timeline block: always (taller when zoomed out);
+    /// - shared ruler of a group open for editing: throughout editing;
+    /// - abutting clip chains: on hover, playback, or dragging.
     private func drawRulers(in ctx: CGContext, dirtyRect: NSRect) {
         let secondPx = Timeline.secondWidth * scale
         let rate = ProjectSettings.shared.frameRate
@@ -466,7 +466,7 @@ final class CanvasView: NSView {
             specs.append(Spec(ruler: tl.rect, originX: tl.rect.minX, duration: tl.duration, k: tl.k))
         }
 
-        // Шкалы обычных клипов — только пока секунда на экране не меньше 8 точек.
+        // Regular clip rulers only appear while one second is at least 8 screen points wide.
         if secondPx >= 8 {
             let editingGroup = groups.first { $0.id == editingGroupID }
             if let g = editingGroup, g.members.isDisjoint(with: attachedIDs), let header = groupHeaderRect(g) {
@@ -482,12 +482,12 @@ final class CanvasView: NSView {
 
             let active = rulerActiveIDs()
             for chain in clipChains() where chain.contains(where: { active.contains($0.id) }) {
-                // У дорожки timeline своя постоянная шкала, у открытой группы — общая.
+                // Timeline tracks have their own permanent ruler; an open group has a shared one.
                 if chain.contains(where: { attachedIDs.contains($0.id) }) { continue }
                 if let g = editingGroup, chain.contains(where: { g.members.contains($0.id) }) { continue }
                 let union = chain.dropFirst().reduce(chain[0].frame) { $0.union($1.frame) }
                 let r = toScreen(union)
-                // Шкала стоит над клипом, а если клип в группе — над заголовком группы.
+                // Ruler sits above the clip, or above the group header if the clip is in a group.
                 let topY = chain.map { clip -> CGFloat in
                     if let g = groupOf(clip.id), let h = groupHeaderRect(g) { return h.minY }
                     return toScreen(clip.frame).minY
@@ -505,7 +505,7 @@ final class CanvasView: NSView {
             let ruler = spec.ruler, duration = spec.duration, k = spec.k
             guard ruler.intersects(dirtyRect), ruler.intersects(bounds) else { continue }
 
-            // Тёмная плашка под шкалой.
+            // Dark backdrop behind the ruler.
             ctx.setFillColor(NSColor(white: 0.06, alpha: 0.96).cgColor)
             ctx.setStrokeColor(NSColor(white: 1, alpha: 0.12).cgColor)
             ctx.setLineWidth(1)
@@ -513,11 +513,11 @@ final class CanvasView: NSView {
             ctx.addPath(CGPath(roundedRect: ruler.insetBy(dx: 0.5, dy: 0.5), cornerWidth: cr, cornerHeight: cr, transform: nil))
             ctx.drawPath(using: .fillStroke)
 
-            // Подписи и деления растут вместе с высотой шкалы.
+            // Labels and ticks scale up with the ruler height.
             let font = NSFont.monospacedDigitSystemFont(ofSize: 9 * k, weight: .regular)
             let majorAttrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor(white: 1, alpha: 0.55)]
             let frameAttrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: NSColor(white: 1, alpha: 0.3)]
-            // Шаг подписей секунд: первый, при котором подписи не налезают друг на друга.
+            // Second label step: the first interval where labels do not overlap.
             let labelStep = labelSteps.first { CGFloat($0) * secondPx >= 46 * k } ?? 3600
             let labelY = ruler.minY + 3 * k
 
@@ -528,11 +528,11 @@ final class CanvasView: NSView {
             let t1 = min(duration, Double((visMaxX - spec.originX) / secondPx))
             let x = { (t: Double) -> CGFloat in (spec.originX + CGFloat(t) * secondPx).rounded() + 0.5 }
 
-            // Линия прилегает к клипу снизу, деления растут вверх.
+            // Baseline hugs the clip below; ticks grow upward.
             base.move(to: CGPoint(x: visMinX, y: ruler.maxY - 0.5))
             base.addLine(to: CGPoint(x: visMaxX, y: ruler.maxY - 0.5))
 
-            // Кадры
+            // Frames
             if framePx >= 5 {
                 let f0 = Int((t0 * rate.fps).rounded(.down)), f1 = Int((t1 * rate.fps).rounded(.up))
                 for f in max(f0, 0)...max(f1, 0) where f % rate.nominal != 0 {
@@ -546,7 +546,7 @@ final class CanvasView: NSView {
                 }
             }
 
-            // Секунды: при сильном отдалении — только подписанные, с шагом подписей.
+            // Seconds: when zoomed far out, draw only labeled ticks at the label step.
             let step = secondPx >= 12 ? 1 : max(1, Int(labelStep))
             var sec = (Int(t0.rounded(.down)) / step) * step
             while Double(sec) <= t1 {
@@ -584,7 +584,7 @@ final class CanvasView: NSView {
         updateHover()
     }
 
-    /// Подгрузить кадры ленты для клипов на экране (с запасом по краям).
+    /// Load filmstrip frames for clips on screen (with edge padding).
     private func updateFilmstrips() {
         let margin = bounds.width * 0.25
         let a = toWorld(CGPoint(x: bounds.minX - margin, y: bounds.minY - margin))
@@ -604,7 +604,7 @@ final class CanvasView: NSView {
 
     private var viewCenter: CGPoint { CGPoint(x: bounds.midX, y: bounds.midY) }
 
-    /// Зум с сохранением мировой точки под `anchor` (курсор или центр экрана).
+    /// Zoom while keeping the world point under `anchor` (cursor or screen center) fixed.
     private func zoom(to newScale: CGFloat, around anchor: CGPoint) {
         stopCameraAnimation()
         let clamped = min(max(newScale, minScale), maxScale)
@@ -641,18 +641,18 @@ final class CanvasView: NSView {
 
     private func updateOverlay() {
         syncTimelineBlocks()
-        needsDisplay = true // шкалы под клипами рисуются вместе с сеткой
+        needsDisplay = true // clip rulers are drawn together with the grid
         let s = window?.backingScaleFactor ?? 2
         for item in items {
             let label = labels[item.id] ?? makeLabel(for: item, scale: s)
             let r = toScreen(item.frame)
-            // Слой клипа лежит в мире и масштабируется зумом — радиус делим на масштаб,
-            // чтобы на экране он всегда был одинаковым.
+            // Clip layer lives in world space and scales with zoom — divide radius by scale
+            // so it always looks the same on screen.
             item.layer.cornerRadius = min(objectCornerRadius, r.width / 2, r.height / 2) / scale
-            item.setAudioGap(2 / scale) // щель между видео и звуком — 2 точки на экране
-            item.setScreenScale(scale)  // разделители кадров — постоянной толщины
+            item.setAudioGap(2 / scale) // gap between video and audio is 2 screen points
+            item.setScreenScale(scale)  // frame dividers keep constant thickness
             if item.isTimeline {
-                // Блок Timeline: подпись по центру чёрного прямоугольника (не скрывается настройкой).
+                // Timeline block: label centered on the black rectangle (never hidden by settings).
                 label.string = item.name
                 label.fontSize = 13
                 label.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
@@ -663,14 +663,14 @@ final class CanvasView: NSView {
                 label.frame = CGRect(x: r.minX, y: r.midY - 9, width: r.width, height: 18)
                 continue
             }
-            let suffix = item.state == .failed ? " · не удалось открыть"
+            let suffix = item.state == .failed ? " · failed to open"
                 : item.duration > 0 ? " · \(formatTime(item.duration))" : ""
             let text = item.name + suffix
             label.string = text
             label.foregroundColor = (selection.contains(item.id) ? accent : NSColor(white: 0.62, alpha: 1)).cgColor
             label.isHidden = r.width < 48 || ProjectSettings.shared.hideClipNames
             if hasClipBelow(item) {
-                // Снизу вплотную другой клип (слои) — имя кладём на клип, на тёмную плашку.
+                // Another clip is stacked directly below (layers) — place name on a dark pill over the clip.
                 let w = (text as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 11, weight: .medium)]).width + 12
                 label.backgroundColor = NSColor(white: 0, alpha: 0.6).cgColor
                 label.cornerRadius = 3
@@ -691,7 +691,7 @@ final class CanvasView: NSView {
         updateGroupHeaders(scale: s)
 
         hintLayer.isHidden = items.contains { !$0.isTimeline }
-        hintLayer.frame = CGRect(x: 0, y: bounds.midY + 90, width: bounds.width, height: 22) // ниже блока Timeline
+        hintLayer.frame = CGRect(x: 0, y: bounds.midY + 90, width: bounds.width, height: 22) // below Timeline block
         positionRenameField()
 
         updateOutlines()
@@ -711,7 +711,7 @@ final class CanvasView: NSView {
     }
 
     private func updateOutlines() {
-        needsDisplay = true // шкала под клипом зависит от того, на какой клип навели
+        needsDisplay = true // clip ruler depends on which clip is hovered
         noAnimation {
             let sel = CGMutablePath()
             let inSelectedGroups = groups.filter { $0.id != editingGroupID && $0.members.isSubset(of: selection) }
@@ -737,8 +737,8 @@ final class CanvasView: NSView {
 
     // MARK: - Chains (clips back to back)
 
-    /// Цепочки клипов, стоящих встык на одной дорожке (конец одного = начало другого,
-    /// одинаковый верх). Одиночный клип — цепочка из одного.
+    /// Chains of clips placed end-to-end on the same track (end of one = start of next,
+    /// same top edge). A standalone clip is a chain of one.
     private func clipChains() -> [[CanvasItem]] {
         let ready = items.filter { $0.state == .ready && $0.duration > 0 }
         func next(_ a: CanvasItem) -> CanvasItem? {
@@ -755,8 +755,8 @@ final class CanvasView: NSView {
         return chains
     }
 
-    /// Клипы, связанные с `item`: цепочка встык на одной дорожке и клипы,
-    /// вплотную друг над другом (слои). Это то, что играет вместе.
+    /// Clips connected to `item`: end-to-end chain on the same track plus clips
+    /// stacked directly above/below (layers). This is what plays together.
     private func component(of item: CanvasItem) -> [CanvasItem] {
         let ready = items.filter { $0.state == .ready && $0.duration > 0 }
         guard ready.contains(where: { $0 === item }) else { return [item] }
@@ -778,15 +778,15 @@ final class CanvasView: NSView {
         return result
     }
 
-    /// Клип, видео которого видно в превью на мировой координате x: из клипов, стоящих
-    /// друг над другом, побеждает верхний (как верхняя дорожка в монтажке).
+    /// Clip whose video is visible in preview at world coordinate x: among stacked clips,
+    /// the topmost wins (like the top track in an NLE).
     private func visibleClip(for item: CanvasItem, atWorldX x: CGFloat) -> CanvasItem {
         component(of: item)
             .filter { $0.kind == .video && $0.frame.minX <= x && x <= $0.frame.maxX }
             .min { ($0.frame.minY, -$0.frame.minX) < ($1.frame.minY, -$1.frame.minX) } ?? item
     }
 
-    /// Вплотную под клипом стоит другой клип (стопка слоёв).
+    /// Another clip sits directly underneath this clip (layer stack).
     private func hasClipBelow(_ item: CanvasItem) -> Bool {
         let f = item.frame
         return items.contains {
@@ -795,7 +795,7 @@ final class CanvasView: NSView {
         }
     }
 
-    /// Где клип начинается в своей цепочке и сколько длится вся цепочка.
+    /// Where the clip starts in its chain and how long the entire chain lasts.
     private func chainContext(_ item: CanvasItem) -> (offset: Double, total: Double) {
         for chain in clipChains() where chain.contains(where: { $0 === item }) {
             var offset = 0.0
@@ -813,19 +813,19 @@ final class CanvasView: NSView {
 
     // MARK: - Razor
 
-    /// Двойной клик: разрезать клип по кадру под курсором на два куска.
+    /// Double-click: split the clip into two pieces at the frame under the cursor.
     private func razor(_ item: CanvasItem, atWorldX x: CGFloat) {
         let t = clipTime(item, worldX: x)
         let oneFrame = 1 / ProjectSettings.shared.frameRate.fps
         guard t >= oneFrame - 1e-6, item.duration - t >= oneFrame - 1e-6 else { NSSound.beep(); return }
         stopPlayback()
-        miniPlayer.detach(itemID: item.id) // у левого куска изменилась длина — переподключим
+        miniPlayer.detach(itemID: item.id) // left piece changed length — reattach
         let undoState = snapshot()
         guard let right = item.split(at: t),
               let index = items.firstIndex(where: { $0 === item }) else { return }
         items.insert(right, at: index + 1)
         registry[right.id] = right
-        recordUndo(undoState, name: "Разрез")
+        recordUndo(undoState, name: "Split")
         for i in groups.indices where groups[i].members.contains(item.id) { groups[i].members.insert(right.id) }
         noAnimation { worldLayer.insertSublayer(right.layer, above: item.layer) }
         selection = [right.id]
@@ -837,7 +837,7 @@ final class CanvasView: NSView {
 
     // MARK: - Playhead (yellow line)
 
-    /// Время в клипе под мировой точкой x, по кадрам проекта.
+    /// Time inside the clip at world x, snapped to project frames.
     private func clipTime(_ item: CanvasItem, worldX x: CGFloat) -> Double {
         let rate = ProjectSettings.shared.frameRate
         let raw = Double((x - item.frame.minX) / item.frame.width) * item.duration
@@ -851,14 +851,14 @@ final class CanvasView: NSView {
         let x = r.minX + r.width * min(max(f, 0), 1)
         var top = r.minY, bottom = r.maxY
         if let g = groupOf(item.id), let header = groupHeaderRect(g) {
-            // Клип в группе: линия идёт по всей высоте группы — от шкалы (когда она видна)
-            // через заголовок до самого нижнего клипа.
+            // Clip in a group: line spans the full group height — from the ruler (when visible)
+            // through the header down to the lowest clip.
             let frames = items.filter { g.members.contains($0.id) }.map(\.frame)
             if let first = frames.first { bottom = toScreen(frames.dropFirst().reduce(first) { $0.union($1) }).maxY }
             let rulerShown = g.id == editingGroupID || !rulerActiveIDs().isDisjoint(with: g.members)
             top = header.minY - (rulerShown ? rulerGap + rulerHeight : 0)
         }
-        // Клип в дорожке timeline: линия заходит и в её постоянную шкалу.
+        // Clip on a timeline track: line also extends into its permanent ruler.
         if let tl = timelineRulers().first(where: { $0.clips.contains { $0 === item } }) {
             top = min(top, tl.rect.minY)
         }
@@ -897,20 +897,20 @@ final class CanvasView: NSView {
         }
     }
 
-    /// Пробел или кнопка Play: играть в превью с жёлтой линии / остановить.
+    /// Space or Play button: play in preview from the yellow playhead / stop.
     private func togglePlayback() {
         if miniPlayer.isPlaying || playbackTask != nil {
             stopPlayback()
             updatePlayheadLines()
             return
         }
-        // Если стоит жёлтая линия плейхеда — всегда играем с неё.
+        // If the yellow playhead is set, always play from it.
         if let ph = playhead, let item = item(with: ph.itemID),
            item.state == .ready, item.duration > 0 {
             startPlayback(item: item, at: ph.time)
             return
         }
-        // Иначе, если выбран блок Timeline — играем его дорожку с начала.
+        // Otherwise, if a Timeline block is selected, play its track from the start.
         if let block = items.first(where: { $0.isTimeline && selection.contains($0.id) }) {
             startTimelinePlayback(block)
             return
@@ -919,20 +919,20 @@ final class CanvasView: NSView {
     }
 
     private func startPlayback(item: CanvasItem, at time: Double) {
-        // Играет всё, что связано с клипом: цепочка встык и клипы, стоящие друг над другом.
+        // Plays everything connected to the clip: abutting chain and stacked clips.
         let clips = component(of: item)
         let x0 = clips.map { $0.frame.minX }.min() ?? item.frame.minX
         let total = Double(((clips.map { $0.frame.maxX }.max() ?? item.frame.maxX) - x0) / Timeline.secondWidth)
         let at = Double((item.frame.minX - x0) / Timeline.secondWidth) + time
-        // Линия в самом конце — играем с начала.
+        // Playhead is at the very end — start from the beginning.
         let start = at >= total - 1 / ProjectSettings.shared.frameRate.fps ? 0 : at
         let first = clips.min { $0.frame.minX < $1.frame.minX } ?? item
-        let name = clips.count == 1 ? first.name : "\(first.name) + ещё \(clips.count - 1)"
+        let name = clips.count == 1 ? first.name : "\(first.name) + \(clips.count - 1) more"
         play(clips, originX: x0, from: start, name: name)
     }
 
-    /// Клик по блоку Timeline: жёлтая линия встаёт в начало его дорожки — на клип,
-    /// который виден в первый момент (из слоёв — верхнее видео, иначе аудио).
+    /// Click on a Timeline block: place the yellow playhead at the start of its track — on the clip
+    /// visible at the first moment (topmost video among layers, otherwise audio).
     private func movePlayheadToTimelineStart(_ block: CanvasItem) {
         let x0 = block.frame.maxX
         let covering = attachedClips(to: block).filter { $0.frame.minX <= x0 + 0.01 && x0 < $0.frame.maxX - 0.01 }
@@ -942,15 +942,15 @@ final class CanvasView: NSView {
         playhead = (clip.id, local)
         updatePlayheadLines()
 
-        // Превью сразу показывает первый кадр таймлайна (время подписано от начала таймлайна).
-        // Только если превью уже открыто — само оно не открывается.
+        // Preview immediately shows the first timeline frame (time shown relative to timeline start).
+        // Only if preview is already open — does not open it automatically.
         guard clip.kind == .video, isPreviewVisible, !miniPlayer.isPlaying, playbackTask == nil else { return }
         let end = attachedClips(to: block).map(\.frame.maxX).max() ?? x0
         miniPlayer.showFrame(item: clip, sourceTime: clip.sourceStart + local, cursor: viewCenter, bounds: bounds,
                              displayOffset: -local, displayTotal: Double((end - x0) / Timeline.secondWidth))
     }
 
-    /// Дорожка блока Timeline с самого начала: время 0 — правый край блока (как в экспорте).
+    /// Track of a Timeline block from the very beginning: time 0 is the block's right edge (same as export).
     private func startTimelinePlayback(_ block: CanvasItem) {
         let x0 = block.frame.maxX
         let clips = attachedClips(to: block).filter { $0.frame.maxX > x0 + 0.01 }
@@ -975,8 +975,8 @@ final class CanvasView: NSView {
         }
     }
 
-    /// Показать кадр клипа через кэшированную упакованную композицию (и заранее прогреть её,
-    /// если ещё не собрана — тогда первый же Space стартанёт мгновенно).
+    /// Show a clip frame via the cached composition (and warm it up ahead of time
+    /// if not built yet — so the very first Space press starts immediately).
     private func scrubOrWarmSequence(clip: CanvasItem, at localTime: Double) {
         let clips = component(of: clip)
         let x0 = clips.map { $0.frame.minX }.min() ?? clip.frame.minX
@@ -1012,7 +1012,7 @@ final class CanvasView: NSView {
         }
     }
 
-    /// Собрать клипы в композицию (время 0 — мировая x `originX`) и играть в превью с момента `start`.
+    /// Build clips into a composition (time 0 = world x `originX`) and play in preview from `start`.
     private func play(_ clips: [CanvasItem], originX x0: CGFloat, from start: Double, name: String) {
         stopPlayback()
         warmSequenceTask?.cancel()
@@ -1040,7 +1040,7 @@ final class CanvasView: NSView {
                                     originX x0: CGFloat, from start: Double, name: String) {
         playingChain = clips
         playingOriginX = x0
-        needsDisplay = true // шкала играющих клипов появляется
+        needsDisplay = true // playing clips ruler appears
         previewPanel?.setAspect(built.aspect)
         miniPlayer.playSequence(built.playerItem, name: name, total: built.total,
                                 aspect: built.aspect, hasVideo: built.videoComposition != nil, from: start)
@@ -1048,21 +1048,21 @@ final class CanvasView: NSView {
     }
 
     private func stopPlayback() {
-        needsDisplay = true // шкала играющей цепочки скрывается
+        needsDisplay = true // playing chain ruler hides
         playbackTask?.cancel()
         playbackTask = nil
         miniPlayer.stop()
         playingChain = []
     }
 
-    /// Какой клип показан в момент `t` композиции (из перекрывающихся — верхний)
-    /// и какое место в нём. Пока ни один клип не покрывает момент — nil.
+    /// Which clip is shown at composition time `t` (topmost among overlapping ones)
+    /// and the local time inside it. Nil if no clip covers that moment.
     private func locate(compositionTime t: Double) -> (CanvasItem, Double)? {
         let x = playingOriginX + CGFloat(t) * Timeline.secondWidth
         let covering = playingChain.filter { c in
             items.contains { $0 === c } && c.frame.minX <= x + 0.001 && x < c.frame.maxX + 0.001
         }
-        // Линия идёт по видео, которое сейчас в кадре; где видео нет — по аудиоклипу.
+        // Playhead tracks the video currently on screen; where there is no video, tracks audio.
         let pool = covering.contains { $0.kind == .video } ? covering.filter { $0.kind == .video } : covering
         guard let top = pool.min(by: { ($0.frame.minY, -$0.frame.minX) < ($1.frame.minY, -$1.frame.minX) }) else { return nil }
         return (top, min(max(Double((x - top.frame.minX) / Timeline.secondWidth), 0), top.duration))
@@ -1075,7 +1075,7 @@ final class CanvasView: NSView {
         updatePlayheadLines()
     }
 
-    /// Обновить текст субтитра на видеовьюпорте и плавающем превью.
+    /// Update subtitle text on the video viewport and floating preview.
     private func refreshActiveSubtitle(item explicitItem: CanvasItem? = nil, localTime explicitLocal: Double? = nil) {
         guard ProjectSettings.shared.showSubtitles else {
             miniPlayer.setSubtitle(nil)
@@ -1094,7 +1094,7 @@ final class CanvasView: NSView {
         var text: String? = nil
         if let (clip, local) = target {
             text = clip.subtitleText(atClipTime: local)
-            // Если у верхнего клипа (например, B-roll) нет субтитров — ищем субтитры у клипов на том же времени X.
+            // If the top clip (e.g., B-roll) has no subtitles, look for subtitles on clips at the same X time.
             if text == nil {
                 let worldX = clip.frame.minX + Timeline.width(forSeconds: local)
                 for other in items where other !== clip && other.state == .ready && !other.subtitles.isEmpty
@@ -1155,7 +1155,7 @@ final class CanvasView: NSView {
             return
         }
 
-        // Наведение на сам вьюпорт: показываем кнопку Play/Pause и не трогаем клипы под ним.
+        // Hovering the viewport itself: show Play/Pause button and ignore clips underneath.
         if miniPlayer.hitTest(screen: p) {
             miniPlayer.setHovered(true)
             if hoveredID != nil { hoveredID = nil; updateOutlines() }
@@ -1165,7 +1165,7 @@ final class CanvasView: NSView {
         }
         miniPlayer.setHovered(false)
 
-        // Наведение на чёрную шкалу timeline — показываем тонкую жёлтую линию предпросмотра плейхеда.
+        // Hovering the black timeline ruler — show thin yellow playhead preview line.
         if let ruler = timelineRulerHit(screen: p) {
             if hoveredID != nil { hoveredID = nil; updateOutlines() }
             if hoveredEdge != nil { hoveredEdge = nil; updateCursor() }
@@ -1208,9 +1208,9 @@ final class CanvasView: NSView {
             updateOutlines()
         }
         updatePlayheadLines()
-        if miniPlayer.isPlaying || playhead != nil { return } // пока играет или стоит плейхед — наведение не сбрасывает композицию в AVPlayer
+        if miniPlayer.isPlaying || playhead != nil { return } // while playing or playhead is set, hover does not reset AVPlayer composition
         if let item = hit, item.state == .ready, item.duration > 0, item.kind == .video {
-            // Где клипы стоят друг над другом — в превью верхнее видео.
+            // Where clips are stacked, preview shows the topmost video.
             let shown = visibleClip(for: item, atWorldX: w.x)
             let fraction = Double((w.x - shown.frame.minX) / shown.frame.width)
             prepareDisplay(for: shown)
@@ -1296,7 +1296,7 @@ final class CanvasView: NSView {
             return
         }
 
-        // Клик по зафиксированному вьюпорту: по кнопке — Play/Pause, иначе — перетаскивание.
+        // Click on the pinned viewport: Play/Pause on the button, otherwise drag.
         if miniPlayer.hitTest(screen: p) {
             if miniPlayer.playPauseHitTest(screen: p) {
                 togglePlayback()
@@ -1309,7 +1309,7 @@ final class CanvasView: NSView {
             return
         }
 
-        // Клик по чёрной шкале timeline — ставим жёлтую линию плейхеда (и поддерживаем скраббинг).
+        // Click on the black timeline ruler — place the yellow playhead (and support scrubbing).
         if let ruler = timelineRulerHit(screen: p) {
             let w = toWorld(p)
             scrubPlayhead(on: ruler, atWorldX: w.x, restartIfPlaying: true)
@@ -1321,21 +1321,21 @@ final class CanvasView: NSView {
         if let hit = edgeHit(screen: p) {
             if !selection.contains(hit.item.id) { selection = [hit.item.id] }
             if hit.edge.isTrim {
-                beginUndoableDrag("Подрезка")
+                beginUndoableDrag("Trim")
                 drag = .trim(beginTrim(hit.item, edge: hit.edge))
             } else {
-                beginUndoableDrag("Высота клипа")
+                beginUndoableDrag("Resize Clip")
                 drag = .resize(itemID: hit.item.id, edge: hit.edge)
             }
             miniPlayer.hide()
-            if hit.edge.isTrim { showTrimFrame(hit.item, edge: hit.edge, cursor: p) } // кадр на краю сразу
+            if hit.edge.isTrim { showTrimFrame(hit.item, edge: hit.edge, cursor: p) } // show edge frame immediately
             noAnimation { updateOverlay() }
             return
         }
 
         let w = toWorld(p)
         if let group = groupHeaderHit(screen: p) {
-            // Заголовок группы: клик выделяет и тащит группу, двойной клик открывает её.
+            // Group header: click selects and drags the group, double-click opens it.
             clearPlayhead()
             if event.clickCount == 2 {
                 enterGroup(group, selecting: nil)
@@ -1343,13 +1343,13 @@ final class CanvasView: NSView {
                 exitGroupEditing()
                 if event.modifierFlags.contains(.shift) { selection.formUnion(group.members) } else { selection = group.members }
                 let origins = moveOrigins()
-                beginUndoableDrag("Перемещение")
+                beginUndoableDrag("Move")
                 drag = .move(startWorld: w, origins: origins)
             }
         } else if let item = hitTest(world: w) {
             if event.clickCount == 2 {
                 if item.isTimeline { beginRename(item); return }
-                // Двойной клик по закрытой группе — открыть её; иначе — razor cut.
+                // Double-click on a closed group opens it; otherwise razor cut.
                 if let g = groupOf(item.id), g.id != editingGroupID {
                     enterGroup(g, selecting: item)
                 } else {
@@ -1357,12 +1357,12 @@ final class CanvasView: NSView {
                 }
                 return
             }
-            // Клик по клипу вне открытой группы закрывает её.
+            // Clicking a clip outside the open group closes it.
             if let e = editingGroupID, groupOf(item.id)?.id != e { exitGroupEditing() }
             if item.state == .ready, item.duration > 0 {
                 let t = clipTime(item, worldX: w.x)
                 playhead = (item.id, t)
-                if miniPlayer.isPlaying || playbackTask != nil { // играет — продолжаем отсюда
+                if miniPlayer.isPlaying || playbackTask != nil { // playing — continue from here
                     startPlayback(item: item, at: t)
                 } else if item.kind == .video {
                     scrubOrWarmSequence(clip: item, at: t)
@@ -1371,7 +1371,7 @@ final class CanvasView: NSView {
             } else if item.isTimeline {
                 movePlayheadToTimelineStart(item)
             }
-            // Клип закрытой группы выделяет всю группу; в открытой — только себя.
+            // A clip in a closed group selects the whole group; in an open group, only itself.
             let unit = selectionUnit(for: item)
             if event.modifierFlags.contains(.shift) {
                 if unit.isSubset(of: selection) { selection.subtract(unit) } else { selection.formUnion(unit) }
@@ -1380,17 +1380,17 @@ final class CanvasView: NSView {
             }
             if selection.contains(item.id) {
                 let origins = moveOrigins()
-                beginUndoableDrag("Перемещение")
+                beginUndoableDrag("Move")
                 drag = .move(startWorld: w, origins: origins)
             }
         } else if let group = editingAreaHit(screen: p) {
-            // Пустое место внутри открытой группы — рамка выделения по её клипам.
+            // Empty space inside an open group — selection marquee scoped to its clips.
             clearPlayhead()
             let base = event.modifierFlags.contains(.shift) ? selection : []
             selection = base
             drag = .marquee(start: p, base: base, limit: group.members)
         } else {
-            clearPlayhead() // клик по пустому канвасу убирает жёлтую линию
+            clearPlayhead() // clicking empty canvas clears the yellow playhead
             exitGroupEditing()
             let base = event.modifierFlags.contains(.shift) ? selection : []
             selection = base
@@ -1411,7 +1411,7 @@ final class CanvasView: NSView {
         case .move(let start, let origins):
             miniPlayer.hide()
             let w = toWorld(p)
-            let free = event.modifierFlags.contains(.command) // ⌘ — без привязок
+            let free = event.modifierFlags.contains(.command) // ⌘ disables snapping
             let delta = snappedMoveDelta(raw: CGSize(width: w.x - start.x, height: w.y - start.y),
                                          origins: origins, free: free)
             for item in items {
@@ -1433,7 +1433,7 @@ final class CanvasView: NSView {
                 let bottom = max(y, f.minY + Timeline.minClipHeight)
                 f.size.height = bottom - f.minY
             case .left, .right:
-                break // подрезка идёт через .trim
+                break // trimming is handled by .trim
             }
             item.frame = f
             noAnimation { updateOverlay() }
@@ -1470,7 +1470,7 @@ final class CanvasView: NSView {
     override func mouseUp(with event: NSEvent) {
         if case .trim(let st) = drag {
             miniPlayer.labelOverride = nil
-            miniPlayer.detach(itemID: st.itemID) // наведение подключит клип с новыми границами
+            miniPlayer.detach(itemID: st.itemID) // next hover will reattach clip with updated bounds
         }
         drag = .none
         if let pending = dragSnapshot {
@@ -1484,7 +1484,7 @@ final class CanvasView: NSView {
         updateHover()
     }
 
-    // Средняя кнопка мыши — пан.
+    // Middle mouse button — pan.
     override func otherMouseDown(with event: NSEvent) {
         stopCameraAnimation()
         drag = .pan(last: location(event))
@@ -1495,7 +1495,7 @@ final class CanvasView: NSView {
     override func otherMouseDragged(with event: NSEvent) { mouseDragged(with: event) }
     override func otherMouseUp(with event: NSEvent) { mouseUp(with: event) }
 
-    /// Трекпад: два пальца — пан. ⌘/Ctrl + скролл (или колесо мыши) — зум к курсору.
+    /// Trackpad: two fingers pan. ⌘/Ctrl + scroll (or mouse wheel) zooms toward cursor.
     override func scrollWheel(with event: NSEvent) {
         stopCameraAnimation()
         let p = location(event)
@@ -1512,7 +1512,7 @@ final class CanvasView: NSView {
         }
     }
 
-    /// Пинч на трекпаде.
+    /// Trackpad pinch gesture.
     override func magnify(with event: NSEvent) {
         let p = location(event)
         lastMouse = p
@@ -1532,9 +1532,9 @@ final class CanvasView: NSView {
                 updateCursor()
                 updateHover()
             }
-        case 24, 69: // = и + на цифровой клавиатуре
+        case 24, 69: // = and + on numeric keypad
             zoomIn(nil)
-        case 27, 78: // - и - на цифровой клавиатуре
+        case 27, 78: // - and - on numeric keypad
             zoomOut(nil)
         case 29 where flags.contains(.shift): // Shift+0
             zoomToActualSize(nil)
@@ -1542,11 +1542,11 @@ final class CanvasView: NSView {
             zoomToFit(nil)
         case 51, 117: // backspace, forward delete
             delete(nil)
-        case 17 where !flags.contains(.shift): // T — к блоку Timeline (по кругу, если их несколько)
+        case 17 where !flags.contains(.shift): // T — jump to Timeline block (cycles if multiple)
             jumpToNextTimeline()
-        case 35 where flags.intersection([.shift, .control, .option]).isEmpty: // P — плавающее превью
+        case 35 where flags.intersection([.shift, .control, .option]).isEmpty: // P — floating preview
             if !event.isARepeat { togglePreview(nil) }
-        case 53: // esc: выйти из группы (она останется выделенной) или снять выделение
+        case 53: // esc: exit group editing (keeping it selected) or clear selection
             if let id = editingGroupID, let g = groups.first(where: { $0.id == id }) {
                 exitGroupEditing()
                 selection = g.members
@@ -1572,7 +1572,7 @@ final class CanvasView: NSView {
 
     // MARK: - Commands
 
-    /// Клип, к которому относится команда: из контекстного меню или единственный выделенный.
+    /// Clip targeted by a command: from the context menu or the sole selected clip.
     private func targetItem(_ sender: Any?) -> CanvasItem? {
         if let item = (sender as? NSMenuItem)?.representedObject as? CanvasItem { return item }
         guard selection.count == 1, let id = selection.first else { return nil }
@@ -1585,11 +1585,11 @@ final class CanvasView: NSView {
         guard !urls.isEmpty else { NSSound.beep(); return }
         let pb = NSPasteboard.general
         pb.clearContents()
-        pb.writeObjects(urls as [NSURL]) // это файлы — их можно вставить и в Finder
+        pb.writeObjects(urls as [NSURL]) // these are files — can also be pasted in Finder
     }
 
-    /// Вставка: сразу после клипа (контекстное меню или один выделенный клип),
-    /// в точку правого клика по пустому месту или в центр экрана.
+    /// Paste: right after a clip (context menu or single selected clip),
+    /// at the right-click point on empty canvas, or at screen center.
     @objc func paste(_ sender: Any?) {
         let urls = videoURLs(from: NSPasteboard.general)
         guard !urls.isEmpty else { NSSound.beep(); return }
@@ -1653,8 +1653,8 @@ final class CanvasView: NSView {
 
     // MARK: - Timeline block & export
 
-    /// Клипы, прикреплённые к правой стороне блока (их начало на правом краю блока),
-    /// вместе со всем, что с ними связано: цепочка встык и слои.
+    /// Clips attached to the right side of the block (starting at the block's right edge),
+    /// along with everything connected to them: abutting chain and layers.
     private func attachedClips(to block: CanvasItem) -> [CanvasItem] {
         let f = block.frame
         let seeds = items.filter {
@@ -1668,7 +1668,7 @@ final class CanvasView: NSView {
         return result
     }
 
-    /// Что едет при перетаскивании: выделенное, а у блока Timeline — ещё и прикреплённая дорожка.
+    /// Items moved during a drag: selection, plus attached track for any Timeline block.
     private func moveOrigins() -> [UUID: CGPoint] {
         var ids = selection
         for item in items where item.isTimeline && selection.contains(item.id) {
@@ -1687,7 +1687,7 @@ final class CanvasView: NSView {
     @objc func addTimeline(_ sender: Any?) {
         let p = ((sender as? NSMenuItem)?.representedObject as? NSValue)?.pointValue ?? toWorld(viewCenter)
         let size = CanvasItem.timelineSize
-        recordUndo(snapshot(), name: "Добавление timeline")
+        recordUndo(snapshot(), name: "Add Timeline")
         let block = CanvasItem(timelineAt: Timeline.snap(CGPoint(x: p.x - size.width / 2, y: p.y - size.height / 2)))
         registry[block.id] = block
         items.append(block)
@@ -1696,14 +1696,14 @@ final class CanvasView: NSView {
         noAnimation { updateOverlay() }
     }
 
-    /// Экспорт прикреплённой к блоку дорожки: время 0 — правый край блока.
+    /// Export the track attached to the block: time 0 is the block's right edge.
     @objc func exportTimeline(_ sender: Any?) {
         guard let window, let block = targetBlock(sender) else { NSSound.beep(); return }
         let x0 = block.frame.maxX
         let sw = Timeline.secondWidth
         let clips = attachedClips(to: block).filter { $0.frame.maxX > x0 + 0.01 }
         guard !clips.isEmpty else {
-            TimelineExporter.fail("К блоку Timeline не прикреплено видео. Придвиньте клип к его правой стороне.", in: window)
+            TimelineExporter.fail("No video attached to this Timeline block. Snap a clip to its right edge.", in: window)
             return
         }
         stopPlayback()
@@ -1715,8 +1715,8 @@ final class CanvasView: NSView {
 
     // MARK: - Default block, rename, jump
 
-    /// На пустом канвасе сразу стоит один блок Timeline: его правый край — в начале координат,
-    /// так что видео, брошенное в центр, удобно прикрепить справа.
+    /// An empty canvas starts with one Timeline block whose right edge is at the origin,
+    /// so video dropped in the center snaps neatly to its right side.
     private func addDefaultTimeline() {
         let size = CanvasItem.timelineSize
         let block = CanvasItem(timelineAt: CGPoint(x: -size.width, y: -size.height / 2))
@@ -1733,7 +1733,7 @@ final class CanvasView: NSView {
         beginRename(block)
     }
 
-    /// Поле ввода прямо на месте надписи блока. Enter или клик мимо — сохранить, Esc — отменить.
+    /// Inline text field over the block label. Enter or click outside saves, Esc cancels.
     private func beginRename(_ block: CanvasItem) {
         endRename(commit: true)
         let field = NSTextField(string: block.name)
@@ -1746,7 +1746,7 @@ final class CanvasView: NSView {
         field.focusRingType = .none
         field.delegate = self
         field.wantsLayer = true
-        field.layer?.zPosition = 100 // поверх слоёв канваса
+        field.layer?.zPosition = 100 // above canvas layers
         addSubview(field)
         renameField = field
         renamingBlock = block
@@ -1769,17 +1769,17 @@ final class CanvasView: NSView {
         let text = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         field.removeFromSuperview()
         if commit, !text.isEmpty, text != block.name {
-            recordUndo(snapshot(), name: "Переименование timeline")
+            recordUndo(snapshot(), name: "Rename Timeline")
             block.title = text
         }
         window?.makeFirstResponder(self)
         noAnimation { updateOverlay() }
     }
 
-    /// Последний блок, к которому прыгали по T, — следующий нажатие берёт по порядку создания.
+    /// Last block jumped to via T — next press picks the next one in creation order.
     private var lastJumpBlockID: UUID?
 
-    /// T: показать блок Timeline вместе с его дорожкой. Блоков несколько — по кругу.
+    /// T: frame a Timeline block together with its track. Cycles when there are multiple.
     private func jumpToNextTimeline() {
         let blocks = items.filter(\.isTimeline)
         guard !blocks.isEmpty else { NSSound.beep(); return }
@@ -1794,7 +1794,7 @@ final class CanvasView: NSView {
         let union = frames.dropFirst().reduce(frames[0]) { $0.union($1) }
         let pad: CGFloat = 100
         let avail = CGSize(width: max(bounds.width - pad * 2, 50), height: max(bounds.height - pad * 2, 50))
-        // Вписать блок с дорожкой, но не ближе 100%.
+        // Fit block and track, but no closer than 100%.
         let s = min(max(min(avail.width / union.width, avail.height / union.height), minScale), 1)
         animateCamera(toScale: s, center: CGPoint(x: union.midX, y: union.midY))
     }
@@ -1806,7 +1806,7 @@ final class CanvasView: NSView {
         cameraAnimation = nil
     }
 
-    /// Плавный перелёт камеры: масштаб меняется в логарифме, центр — по прямой в мире.
+    /// Smooth camera fly-to: scale interpolates logarithmically, center linearly in world space.
     private func animateCamera(toScale s1: CGFloat, center c1: CGPoint, duration: Double = 0.4) {
         stopCameraAnimation()
         let s0 = scale
@@ -1829,15 +1829,15 @@ final class CanvasView: NSView {
 
     // MARK: - Audio: detach / merge
 
-    /// Отделить звук видео в отдельный аудиоклип прямо под видео (вплотную — он остаётся
-    /// в той же стопке и звучит при воспроизведении и экспорте).
+    /// Detach a video's audio into a separate audio clip directly below it (flush — stays
+    /// in the same stack and plays during playback and export).
     @objc func detachAudio(_ sender: Any?) {
         guard let video = targetItem(sender), video.kind == .video,
               let link = video.audio, let range = video.audibleRange else { NSSound.beep(); return }
-        recordUndo(snapshot(), name: "Отделение аудио")
+        recordUndo(snapshot(), name: "Detach Audio")
         let length = range.upperBound - range.lowerBound
-        // Раскладка не меняется: картинка остаётся на месте, полоса звука становится
-        // отдельным клипом там же, где была. Меняются только углы (у каждого свои 4).
+        // Layout does not change: video stays in place, audio strip becomes
+        // a separate clip in the same spot. Only corners change (each gets its own 4).
         let strip = video.audioStripHeight
         video.audio = nil
         video.frame.size.height -= strip
@@ -1857,7 +1857,7 @@ final class CanvasView: NSView {
         updateFilmstrips()
     }
 
-    /// Выделены ровно одно видео без звука и один аудиоклип.
+    /// True when exactly one muted/audio-less video and one audio clip are selected.
     private func mergePair() -> (video: CanvasItem, audio: CanvasItem)? {
         let picked = items.filter { selection.contains($0.id) && $0.state == .ready }
         guard picked.count == 2,
@@ -1867,16 +1867,16 @@ final class CanvasView: NSView {
         return (video, audio)
     }
 
-    /// Прикрепить аудиоклип к видео: звук остаётся там же по времени, если перекрывает видео,
-    /// иначе ставится с начала видео. Аудиоклип исчезает с канваса — теперь это звук видео.
+    /// Attach an audio clip to a video: keeps its time position if it overlaps the video,
+    /// otherwise aligns to the start of the video. The audio clip leaves the canvas and becomes the video's audio.
     @objc func mergeAudio(_ sender: Any?) {
         guard let (video, audio) = mergePair(), let source = audio.audio else { NSSound.beep(); return }
-        recordUndo(snapshot(), name: "Объединение видео и аудио")
+        recordUndo(snapshot(), name: "Merge Video and Audio")
         let overlaps = audio.frame.maxX > video.frame.minX && audio.frame.minX < video.frame.maxX
         let startInVideo = overlaps ? Double((audio.frame.minX - video.frame.minX) / Timeline.secondWidth) : 0
         video.audio = LinkedAudio(asset: source.asset, url: source.url, zero: audio.sourceStart - startInVideo,
                                   rangeStart: audio.sourceStart, rangeEnd: audio.sourceStart + audio.duration)
-        // Полоса звука добавляется под картинкой: клип выше на половину, картинка того же размера.
+        // Audio strip is added beneath the picture: clip is 1.5x taller, picture keeps the same size.
         video.frame.size.height = (video.frame.height * 1.5).rounded()
         video.relayout()
         miniPlayer.detach(itemID: video.id)
@@ -1905,7 +1905,7 @@ final class CanvasView: NSView {
                  groups: groups, groupCounter: groupCounter)
     }
 
-    /// Запомнить состояние `before` как шаг отмены с названием `name`.
+    /// Record state `before` as an undo step named `name`.
     private func recordUndo(_ before: Snapshot, name: String) {
         guard let um = window?.undoManager else { return }
         um.registerUndo(withTarget: self) { target in
@@ -1918,8 +1918,8 @@ final class CanvasView: NSView {
         dragSnapshot = (snapshot(), name)
     }
 
-    /// Применить снимок. Текущее состояние регистрируется встречным шагом —
-    /// так undo становится redo и наоборот.
+    /// Apply a snapshot. Current state is registered as the inverse step —
+    /// so undo becomes redo and vice versa.
     private func restore(_ snap: Snapshot, name: String) {
         recordUndo(snapshot(), name: name)
         stopPlayback()
@@ -1944,7 +1944,7 @@ final class CanvasView: NSView {
             return item
         }
         noAnimation {
-            for item in items { worldLayer.addSublayer(item.layer) } // порядок слоёв = порядок клипов
+            for item in items { worldLayer.addSublayer(item.layer) } // layer order = clip order
         }
         groups = snap.groups
         groupCounter = snap.groupCounter
@@ -1961,12 +1961,12 @@ final class CanvasView: NSView {
     @objc func undo(_ sender: Any?) { window?.undoManager?.undo() }
     @objc func redo(_ sender: Any?) { window?.undoManager?.redo() }
 
-    /// Не во время перетаскивания — иначе undo сломает незаконченное действие.
+    /// Not while dragging — otherwise undo would corrupt an in-progress action.
     private var isIdle: Bool { if case .none = drag { return true } else { return false } }
 
     // MARK: - Groups
 
-    /// Добавить к набору клипов все клипы их групп.
+    /// Expand a clip set to include all members of their groups.
     private func expandToGroups(_ ids: Set<UUID>) -> Set<UUID> {
         var result = ids
         for g in groups where !g.members.isDisjoint(with: ids) { result.formUnion(g.members) }
@@ -1984,13 +1984,13 @@ final class CanvasView: NSView {
         groups.first { $0.members.contains(itemID) }
     }
 
-    /// Клип в закрытой группе: правится только вместе с группой.
+    /// Clip inside a closed group: edited only together with the group.
     private func isLocked(_ item: CanvasItem) -> Bool {
         guard let g = groupOf(item.id) else { return false }
         return g.id != editingGroupID
     }
 
-    /// Что выделяет клик по клипу: сам клип или всю его закрытую группу.
+    /// What clicking a clip selects: the clip itself or its entire closed group.
     private func selectionUnit(for item: CanvasItem) -> Set<UUID> {
         isLocked(item) ? expandToGroups([item.id]) : [item.id]
     }
@@ -2007,7 +2007,7 @@ final class CanvasView: NSView {
         noAnimation { updateOverlay() }
     }
 
-    /// Открытая группа исчезла (разгруппировали / удалили клипы) — выходим из неё.
+    /// Open group disappeared (ungrouped / clips deleted) — exit group editing.
     private func dropStaleEditing() {
         if let id = editingGroupID, !groups.contains(where: { $0.id == id }) { editingGroupID = nil }
     }
@@ -2019,15 +2019,15 @@ final class CanvasView: NSView {
     }
 
     @objc func groupSelection(_ sender: Any?) {
-        // Блок Timeline в группы не входит.
+        // Timeline blocks cannot be grouped.
         let selection = Set(selection.filter { item(with: $0)?.isTimeline == false })
         guard !selection.isEmpty else { NSSound.beep(); return }
-        recordUndo(snapshot(), name: "Группировка")
-        // Вложенных групп пока нет: клипы уходят из старых групп в новую.
+        recordUndo(snapshot(), name: "Group")
+        // No nested groups yet: clips move out of old groups into the new one.
         for i in groups.indices { groups[i].members.subtract(selection) }
         groups.removeAll { $0.members.isEmpty }
         groupCounter += 1
-        groups.append(CanvasGroup(name: "Группа \(groupCounter)", members: selection))
+        groups.append(CanvasGroup(name: "Group \(groupCounter)", members: selection))
         editingGroupID = nil
         noAnimation { updateOverlay() }
     }
@@ -2036,29 +2036,29 @@ final class CanvasView: NSView {
         let undoState = snapshot()
         let before = groups.count
         groups.removeAll { !$0.members.isDisjoint(with: selection) }
-        if groups.count == before { NSSound.beep() } else { recordUndo(undoState, name: "Разгруппировка") }
+        if groups.count == before { NSSound.beep() } else { recordUndo(undoState, name: "Ungroup") }
         dropStaleEditing()
         noAnimation { updateOverlay() }
     }
 
-    // MARK: Group header (цветной прямоугольник с названием над шкалой)
+    // MARK: Group header (colored bar with title above the ruler)
 
     private final class GroupHeader {
         let layer = CALayer()
         let text = CATextLayer()
     }
 
-    /// Цвета групп: (название, заливка, цвет текста).
+    /// Group colors: (name, fill, text color).
     private static let groupPalette: [(name: String, color: NSColor, text: NSColor)] = [
-        ("Серый", NSColor(calibratedWhite: 0.36, alpha: 1), .white),
-        ("Красный", NSColor(calibratedRed: 0.80, green: 0.28, blue: 0.27, alpha: 1), .white),
-        ("Оранжевый", NSColor(calibratedRed: 0.88, green: 0.52, blue: 0.20, alpha: 1), .white),
-        ("Жёлтый", NSColor(calibratedRed: 0.90, green: 0.76, blue: 0.22, alpha: 1), NSColor(calibratedWhite: 0.1, alpha: 1)),
-        ("Зелёный", NSColor(calibratedRed: 0.30, green: 0.62, blue: 0.38, alpha: 1), .white),
-        ("Бирюзовый", NSColor(calibratedRed: 0.20, green: 0.60, blue: 0.62, alpha: 1), .white),
-        ("Синий", NSColor(calibratedRed: 0.25, green: 0.50, blue: 0.85, alpha: 1), .white),
-        ("Фиолетовый", NSColor(calibratedRed: 0.55, green: 0.38, blue: 0.80, alpha: 1), .white),
-        ("Розовый", NSColor(calibratedRed: 0.80, green: 0.38, blue: 0.60, alpha: 1), .white),
+        ("Gray", NSColor(calibratedWhite: 0.36, alpha: 1), .white),
+        ("Red", NSColor(calibratedRed: 0.80, green: 0.28, blue: 0.27, alpha: 1), .white),
+        ("Orange", NSColor(calibratedRed: 0.88, green: 0.52, blue: 0.20, alpha: 1), .white),
+        ("Yellow", NSColor(calibratedRed: 0.90, green: 0.76, blue: 0.22, alpha: 1), NSColor(calibratedWhite: 0.1, alpha: 1)),
+        ("Green", NSColor(calibratedRed: 0.30, green: 0.62, blue: 0.38, alpha: 1), .white),
+        ("Teal", NSColor(calibratedRed: 0.20, green: 0.60, blue: 0.62, alpha: 1), .white),
+        ("Blue", NSColor(calibratedRed: 0.25, green: 0.50, blue: 0.85, alpha: 1), .white),
+        ("Purple", NSColor(calibratedRed: 0.55, green: 0.38, blue: 0.80, alpha: 1), .white),
+        ("Pink", NSColor(calibratedRed: 0.80, green: 0.38, blue: 0.60, alpha: 1), .white),
     ]
 
     private static func swatch(_ color: NSColor) -> NSImage {
@@ -2069,8 +2069,8 @@ final class CanvasView: NSView {
         }
     }
 
-    /// Место заголовка: прямо над клипами, на всю ширину группы (от первого клипа до последнего).
-    /// Шкала при наведении рисуется ещё выше — над заголовком.
+    /// Header placement: directly above the clips, spanning the full width of the group (first clip to last).
+    /// Hover ruler is drawn even higher — above the header.
     private func groupHeaderRect(_ g: CanvasGroup) -> CGRect? {
         let frames = items.filter { g.members.contains($0.id) }.map(\.frame)
         guard let first = frames.first else { return nil }
@@ -2083,8 +2083,8 @@ final class CanvasView: NSView {
         groups.last { groupHeaderRect($0)?.contains(p) == true }
     }
 
-    /// Пустое место внутри открытой группы (невидимая область вокруг её клипов) —
-    /// отсюда тянется рамка выделения по клипам группы.
+    /// Empty space inside an open group (invisible area around its clips) —
+    /// dragging here draws a selection marquee over the group's clips.
     private func editingAreaHit(screen p: CGPoint) -> CanvasGroup? {
         guard let id = editingGroupID, let g = groups.first(where: { $0.id == id }),
               groupScreenRect(g)?.contains(p) == true else { return nil }
@@ -2123,7 +2123,7 @@ final class CanvasView: NSView {
             header.layer.backgroundColor = style.color.cgColor
             header.layer.borderWidth = isSelected ? 1.5 : 0
             header.text.contentsScale = s
-            header.text.string = isEditing ? "\(g.name) · редактирование (Esc — выйти)" : g.name
+            header.text.string = isEditing ? "\(g.name) · editing (Esc to exit)" : g.name
             header.text.foregroundColor = style.text.cgColor
             header.text.frame = CGRect(x: 8, y: (r.height - 14) / 2, width: max(r.width - 16, 0), height: 14)
             header.text.isHidden = r.width < 40
@@ -2139,7 +2139,7 @@ final class CanvasView: NSView {
     @objc func setGroupColor(_ sender: NSMenuItem) {
         guard let id = sender.representedObject as? UUID,
               let i = groups.firstIndex(where: { $0.id == id }), groups[i].colorIndex != sender.tag else { return }
-        recordUndo(snapshot(), name: "Цвет группы")
+        recordUndo(snapshot(), name: "Group Color")
         groups[i].colorIndex = sender.tag
         noAnimation { updateOverlay() }
     }
@@ -2160,7 +2160,7 @@ final class CanvasView: NSView {
 
         miniPlayer.hide()
         if let group = groupHeaderHit(screen: p) {
-            // Правый клик по заголовку группы: выбор цвета и действия с группой.
+            // Right-click on group header: color picker and group actions.
             selection = group.members
             noAnimation { updateOverlay() }
             for (i, entry) in Self.groupPalette.enumerated() {
@@ -2173,18 +2173,18 @@ final class CanvasView: NSView {
                 menu.addItem(mi)
             }
             menu.addItem(.separator())
-            add("Редактировать группу", #selector(editGroup(_:)), group.members.first.flatMap { item(with: $0) })
-            add("Разгруппировать", #selector(ungroupSelection(_:)), nil)
+            add("Edit Group", #selector(editGroup(_:)), group.members.first.flatMap { item(with: $0) })
+            add("Ungroup", #selector(ungroupSelection(_:)), nil)
             menu.addItem(.separator())
-            add("Удалить группу с клипами", #selector(delete(_:)), nil)
+            add("Delete Group and Clips", #selector(delete(_:)), nil)
         } else if let item = hitTest(world: w), item.isTimeline {
             if let e = editingGroupID, groupOf(item.id)?.id != e { exitGroupEditing() }
             selection = [item.id]
             noAnimation { updateOverlay() }
-            add("Экспортировать…", #selector(exportTimeline(_:)), item)
-            add("Переименовать", #selector(renameTimeline(_:)), item)
+            add("Export…", #selector(exportTimeline(_:)), item)
+            add("Rename", #selector(renameTimeline(_:)), item)
             menu.addItem(.separator())
-            add("Удалить", #selector(delete(_:)), item)
+            add("Delete", #selector(delete(_:)), item)
         } else if let item = hitTest(world: w) {
             if let e = editingGroupID, groupOf(item.id)?.id != e { exitGroupEditing() }
             if !selection.contains(item.id) {
@@ -2192,36 +2192,36 @@ final class CanvasView: NSView {
                 noAnimation { updateOverlay() }
             }
             if isLocked(item) {
-                add("Редактировать группу", #selector(editGroup(_:)), item)
+                add("Edit Group", #selector(editGroup(_:)), item)
                 menu.addItem(.separator())
             }
-            add("Копировать", #selector(copy(_:)), item)
-            add("Вставить после клипа", #selector(paste(_:)), item)
+            add("Copy", #selector(copy(_:)), item)
+            add("Paste After Clip", #selector(paste(_:)), item)
             menu.addItem(.separator())
-            add("Информация", #selector(showClipInfo(_:)), item)
+            add("Get Info", #selector(showClipInfo(_:)), item)
             if item.state == .ready, item.audibleRange != nil || item.isAudio {
-                add("Транскрибировать клип", #selector(transcribeMenuClip(_:)), item)
+                add("Transcribe Clip", #selector(transcribeMenuClip(_:)), item)
             }
             menu.addItem(.separator())
             if item.kind == .video, item.audibleRange != nil {
-                add("Отделить аудио", #selector(detachAudio(_:)), item)
+                add("Detach Audio", #selector(detachAudio(_:)), item)
             }
             if mergePair() != nil {
-                add("Объединить видео и аудио", #selector(mergeAudio(_:)), nil)
+                add("Merge Video and Audio", #selector(mergeAudio(_:)), nil)
             }
             if (item.kind == .video && item.audibleRange != nil) || mergePair() != nil { menu.addItem(.separator()) }
-            add("Сгруппировать", #selector(groupSelection(_:)), nil)
+            add("Group", #selector(groupSelection(_:)), nil)
             if groups.contains(where: { !$0.members.isDisjoint(with: selection) }) {
-                add("Разгруппировать", #selector(ungroupSelection(_:)), nil)
+                add("Ungroup", #selector(ungroupSelection(_:)), nil)
             }
             menu.addItem(.separator())
-            add("Удалить", #selector(delete(_:)), item)
+            add("Delete", #selector(delete(_:)), item)
         } else {
-            add("Вставить", #selector(paste(_:)), NSValue(point: w))
-            add("Добавить timeline", #selector(addTimeline(_:)), NSValue(point: w))
+            add("Paste", #selector(paste(_:)), NSValue(point: w))
+            add("Add Timeline", #selector(addTimeline(_:)), NSValue(point: w))
             if !selection.isEmpty {
                 menu.addItem(.separator())
-                add("Сгруппировать выделенное", #selector(groupSelection(_:)), nil)
+                add("Group Selection", #selector(groupSelection(_:)), nil)
             }
         }
         return menu
@@ -2241,7 +2241,7 @@ final class CanvasView: NSView {
                 if let window = self.window {
                     let alert = NSAlert()
                     alert.alertStyle = .warning
-                    alert.messageText = "Не удалось транскрибировать клип"
+                    alert.messageText = "Failed to Transcribe Clip"
                     alert.informativeText = (error as? MCPError)?.message ?? error.localizedDescription
                     alert.beginSheetModal(for: window, completionHandler: nil)
                 }
@@ -2263,7 +2263,7 @@ final class CanvasView: NSView {
 
     @objc func delete(_ sender: Any?) {
         guard !selection.isEmpty else { return }
-        recordUndo(snapshot(), name: "Удаление")
+        recordUndo(snapshot(), name: "Delete")
         for item in items where selection.contains(item.id) {
             item.layer.removeFromSuperlayer()
             labels.removeValue(forKey: item.id)?.removeFromSuperlayer()
@@ -2326,9 +2326,9 @@ final class CanvasView: NSView {
         if let ext = UTType(filenameExtension: "cutboard") {
             panel.allowedContentTypes = [ext]
         }
-        panel.nameFieldStringValue = "Проект.cutboard"
+        panel.nameFieldStringValue = "Untitled.cutboard"
         panel.canCreateDirectories = true
-        panel.title = "Сохранить проект"
+        panel.title = "Save Project"
         panel.beginSheetModal(for: window) { [weak self] response in
             guard response == .OK, let url = panel.url else { return }
             MainActor.assumeIsolated {
@@ -2393,7 +2393,7 @@ final class CanvasView: NSView {
             if let window {
                 let alert = NSAlert()
                 alert.alertStyle = .warning
-                alert.messageText = "Не удалось сохранить проект"
+                alert.messageText = "Failed to Save Project"
                 alert.informativeText = error.localizedDescription
                 alert.beginSheetModal(for: window, completionHandler: nil)
             }
@@ -2409,7 +2409,7 @@ final class CanvasView: NSView {
         panel.allowedContentTypes = types
         panel.allowsMultipleSelection = false
         panel.canChooseDirectories = false
-        panel.title = "Импортировать XML-файл (FCPXML)"
+        panel.title = "Import XML File (FCPXML)"
         panel.beginSheetModal(for: window) { [weak self] response in
             guard response == .OK, let url = panel.url else { return }
             MainActor.assumeIsolated {
@@ -2436,7 +2436,7 @@ final class CanvasView: NSView {
         }
     }
 
-    /// Добавить файлы (видео, аудио или FCPXML из DaVinci Resolve) в центр текущего вида.
+    /// Add files (video, audio, or FCPXML from DaVinci Resolve) at the center of the current view.
     func importVideos(_ urls: [URL]) {
         let fcpxml = urls.filter(isFCPXML)
         let videos = urls.filter(isVideo)
@@ -2452,14 +2452,14 @@ final class CanvasView: NSView {
 
     // MARK: - Items
 
-    /// Клипы ставятся «дорожками» друг под другом: левый край — в точке `anchor`
-    /// (начало на шкале времени), между дорожками — одна точка сетки.
+    /// Clips are placed as tracks stacked vertically: left edge at `anchor`
+    /// (start on the time scale), with grid spacing between tracks.
     private func addVideos(_ urls: [URL], at anchor: CGPoint, after previous: CanvasItem? = nil) {
-        let h = Timeline.defaultClipHeight * 1.5, gap = Timeline.secondWidth * 5 // место под шкалу, заголовок группы и имя файла
+        let h = Timeline.defaultClipHeight * 1.5, gap = Timeline.secondWidth * 5 // room for ruler, group header, and file name
         let total = CGFloat(urls.count) * h + CGFloat(urls.count - 1) * gap
         var x = Timeline.snap(anchor.x)
         var y0 = Timeline.snap(anchor.y - total / 2)
-        // Бросили рядом с концом клипа — ставим сразу после него на ту же дорожку.
+        // Dropped near a clip's end — place immediately after it on the same track.
         let reach = (clipSnapDistance * 2.5) / scale
         if let prev = previous ?? items.last(where: {
             abs(anchor.x - $0.frame.maxX) <= reach && anchor.y >= $0.frame.minY && anchor.y <= $0.frame.maxY
@@ -2467,7 +2467,7 @@ final class CanvasView: NSView {
             x = prev.frame.maxX
             y0 = prev.frame.minY
         }
-        recordUndo(snapshot(), name: urls.count == 1 ? "Добавление клипа" : "Добавление клипов")
+        recordUndo(snapshot(), name: urls.count == 1 ? "Add Clip" : "Add Clips")
         var newIDs: Set<UUID> = []
         for (i, url) in urls.enumerated() {
             let origin = CGPoint(x: x, y: y0 + CGFloat(i) * (h + gap))
@@ -2496,11 +2496,11 @@ final class CanvasView: NSView {
         items.first { $0.id == id }
     }
 
-    /// Сдвиг группы перемещаемых клипов с привязками:
-    /// 1) начало группы прилипает к концу соседнего клипа, а конец — к началу
-    ///    (клипы встают встык, даже если длительность не целая);
-    /// 2) если прилипли к клипу, верх выравнивается по его дорожке;
-    /// 3) иначе — привязка к точкам сетки.
+    /// Offset for a group of dragged clips with snapping:
+    /// 1) group start snaps to a neighbor's end, and group end snaps to a neighbor's start
+    ///    (clips snap flush even when duration is non-integer);
+    /// 2) when snapped to a clip, the top aligns to its track;
+    /// 3) otherwise snaps to grid dots.
     private func snappedMoveDelta(raw: CGSize, origins: [UUID: CGPoint], free: Bool) -> CGSize {
         let moving = items.filter { origins[$0.id] != nil }
         guard let first = moving.first else { return raw }
@@ -2509,7 +2509,7 @@ final class CanvasView: NSView {
         }
         let moved = box.offsetBy(dx: raw.width, dy: raw.height)
 
-        // ⌘ — без магнитов, но начало всё равно попадает на границу кадра проекта.
+        // ⌘ disables magnets, but start still snaps to a project frame boundary.
         if free {
             noAnimation { snapGuide.isHidden = true }
             let fps = ProjectSettings.shared.frameRate.fps
@@ -2521,9 +2521,9 @@ final class CanvasView: NSView {
 
         let t = clipSnapDistance / scale
 
-        // Магниты по X и по Y ищутся независимо и срабатывают одновременно:
-        // клип может встать встык к соседу слева и при этом лечь вплотную под клип сверху.
-        // Из кандидатов каждой оси побеждает ближайший; нет магнита — остаётся сетка.
+        // X and Y magnets are evaluated independently and can trigger simultaneously:
+        // a clip can snap end-to-end after a left neighbor while sitting flush under a clip above.
+        // Nearest candidate wins on each axis; without a magnet, grid snapping applies.
         var bestX: (dist: CGFloat, dx: CGFloat, guideX: CGFloat, clip: CGRect, chain: Bool)?
         var bestY: (dist: CGFloat, dy: CGFloat, guideY: CGFloat, clip: CGRect)?
         func offerX(_ edge: CGFloat, _ target: CGFloat, _ f: CGRect, chain: Bool) {
@@ -2540,13 +2540,13 @@ final class CanvasView: NSView {
         }
 
         for other in items where origins[other.id] == nil {
-            // У блока Timeline клипы прилипают к его рабочей части — под полосой шкалы.
+            // For a Timeline block, clips snap to its working area — below the ruler bar.
             let f = other.isTimeline ? timelineContentRect(other) : other.frame
             let nearRow = moved.maxY >= f.minY - f.height && moved.minY <= f.maxY + f.height
             let overlapX = moved.maxX > f.minX && moved.minX < f.maxX
             let nearX = moved.maxX >= f.minX - t && moved.minX <= f.maxX + t
 
-            // X: встык после клипа / перед клипом (цепочка) и выравнивание начал/концов.
+            // X: flush after/before a clip (chain) and aligning starts/ends.
             if nearRow {
                 offerX(moved.minX, f.maxX, f, chain: true)
                 offerX(moved.maxX, f.minX, f, chain: true)
@@ -2556,7 +2556,7 @@ final class CanvasView: NSView {
                 offerX(moved.maxX, f.maxX, f, chain: false)
             }
 
-            // Y: вплотную под / над клипом (слои) и та же дорожка (верх к верху).
+            // Y: flush below/above a clip (layers) and same track (top to top).
             if overlapX, !other.isTimeline {
                 offerY(moved.minY, f.maxY, f)
                 offerY(moved.maxY, f.minY, f)
@@ -2564,8 +2564,8 @@ final class CanvasView: NSView {
             if nearX { offerY(moved.minY, f.minY, f) }
         }
 
-        // Встали встык к клипу — верх тянется к его дорожке с более сильным магнитом
-        // (если по Y нет более близкого кандидата, например слоя).
+        // Snapped flush to a clip — pull top toward its track with a stronger magnet
+        // (unless there is a closer Y candidate, such as a layer).
         if let x = bestX, x.chain {
             offerY(moved.minY, x.clip.minY, x.clip, limit: max(t * 3, Timeline.secondWidth * 2))
         }
@@ -2573,7 +2573,7 @@ final class CanvasView: NSView {
         if let x = bestX { dx = x.dx }
         if let y = bestY { dy = y.dy }
 
-        // Направляющие: вертикальная — для магнита по X, горизонтальная — по Y. Можно обе сразу.
+        // Guides: vertical for X magnet, horizontal for Y magnet. Both can show at once.
         let snapped = box.offsetBy(dx: dx, dy: dy)
         let path = CGMutablePath()
         if let x = bestX {
@@ -2593,8 +2593,8 @@ final class CanvasView: NSView {
         return CGSize(width: dx, height: dy)
     }
 
-    /// Край клипа рядом с курсором (экранные координаты): левый/правый — подрезка,
-    /// верх/низ — высота. У совсем узких/низких на экране клипов края не ловим.
+    /// Clip edge near cursor (screen coordinates): left/right trims,
+    /// top/bottom resizes height. Ignored on very narrow/short clips on screen.
     private func edgeHit(screen p: CGPoint) -> (item: CanvasItem, edge: Edge)? {
         for item in items.reversed() {
             let r = toScreen(item.frame)
@@ -2608,27 +2608,27 @@ final class CanvasView: NSView {
                 if abs(p.y - r.minY) <= edgeTolerance { return (item, .top) }
                 if abs(p.y - r.maxY) <= edgeTolerance { return (item, .bottom) }
             }
-            if r.contains(p) { return nil } // курсор внутри верхнего клипа — не край
+            if r.contains(p) { return nil } // cursor is inside a topmost clip — not an edge
         }
         return nil
     }
 
     // MARK: - Trim
 
-    /// Во время подрезки превью (или мини-плеер над курсором) показывает кадр на краю:
-    /// новый первый кадр для левого края, новый последний — для правого.
+    /// While trimming, preview (or mini-player above cursor) shows the edge frame:
+    /// new first frame for the left edge, new last frame for the right edge.
     private func showTrimFrame(_ item: CanvasItem, edge: Edge, cursor: CGPoint) {
         let rate = ProjectSettings.shared.frameRate
         let oneFrame = 1 / rate.fps
         let isLeft = edge == .left
         let sourceTime = isLeft ? item.sourceStart : max(item.sourceStart, item.sourceStart + item.duration - oneFrame)
-        miniPlayer.labelOverride = "\(isLeft ? "Начало" : "Конец") \(rate.timecode(sourceTime))"
-            + " · длит. \(rate.timecode(item.duration))"
+        miniPlayer.labelOverride = "\(isLeft ? "In" : "Out") \(rate.timecode(sourceTime))"
+            + " · dur. \(rate.timecode(item.duration))"
         miniPlayer.showFrame(item: item, sourceTime: sourceTime, cursor: cursor, bounds: bounds)
     }
 
     private func beginTrim(_ item: CanvasItem, edge: Edge) -> TrimState {
-        // Старый отрезок в плеере больше не годится.
+        // Previous segment in the player is no longer valid.
         if playingChain.contains(where: { $0 === item }) { stopPlayback() }
         miniPlayer.detach(itemID: item.id)
 
@@ -2640,8 +2640,8 @@ final class CanvasView: NSView {
                          minX: f.minX, prevLimit: prev, nextLimit: next)
     }
 
-    /// Двигаем край по кадрам проекта. Нельзя: короче одного кадра, за пределы файла
-    /// и поверх соседнего клипа на той же дорожке. Рядом с краем соседа край прилипает к нему.
+    /// Move edge in project frame increments. Cannot be shorter than one frame, go past file bounds,
+    /// or overlap a neighboring clip on the same track. Snaps when near a neighbor's edge.
     private func updateTrim(_ item: CanvasItem, _ st: TrimState, toWorldX x: CGFloat) {
         let fps = ProjectSettings.shared.frameRate.fps
         let oneFrame = 1 / fps
@@ -2661,7 +2661,7 @@ final class CanvasView: NSView {
         case .left:
             var start = x
             if abs(start - st.prevLimit) <= magnet { start = st.prevLimit }
-            var delta = Double((start - st.minX) / sw) // >0 — укорачиваем, <0 — удлиняем
+            var delta = Double((start - st.minX) / sw) // >0 shortens, <0 lengthens
             if start != st.prevLimit { delta = (delta * fps).rounded() / fps }
             let minDelta = max(-st.sourceStart, Double((st.prevLimit - st.minX) / sw))
             delta = min(max(delta, minDelta), st.duration - oneFrame)
@@ -2673,7 +2673,7 @@ final class CanvasView: NSView {
         if let ph = playhead, ph.itemID == item.id { playhead = (item.id, min(max(ph.time, 0), item.duration)) }
     }
 
-    /// Верхний объект под точкой (последний добавленный рисуется сверху).
+    /// Topmost object under a point (last added is drawn on top).
     private func hitTest(world p: CGPoint) -> CanvasItem? {
         items.last { $0.visualFrame.contains(p) }
     }
@@ -2686,19 +2686,19 @@ final class CanvasView: NSView {
             ?? UTType(filenameExtension: url.pathExtension)
     }
 
-    /// Видео или аудиофайл (mp3, wav, m4a, aiff…), который можно положить на канвас.
+    /// Video or audio file (mp3, wav, m4a, aiff…) that can be placed on the canvas.
     private func isVideo(_ url: URL) -> Bool {
         guard let type = contentType(url) else { return false }
         return type.conforms(to: .movie) || type.conforms(to: .audio)
     }
 
-    /// Только звук — станет аудиоклипом.
+    /// Audio-only file — becomes an audio clip.
     private func isAudioFile(_ url: URL) -> Bool {
         guard let type = contentType(url) else { return false }
         return type.conforms(to: .audio) && !type.conforms(to: .movie)
     }
 
-    /// Файл проекта FCPXML (DaVinci Resolve / Final Cut Pro).
+    /// FCPXML project file (DaVinci Resolve / Final Cut Pro).
     private func isFCPXML(_ url: URL) -> Bool {
         guard url.isFileURL else { return false }
         let ext = url.pathExtension.lowercased()
@@ -2779,12 +2779,12 @@ extension CanvasView: NSMenuItemValidation {
         case #selector(undo(_:)):
             let um = window?.undoManager
             menuItem.title = (um?.canUndo == true && !(um?.undoActionName.isEmpty ?? true))
-                ? "Отменить: \(um!.undoActionName)" : "Отменить"
+                ? "Undo \(um!.undoActionName)" : "Undo"
             return um?.canUndo == true && isIdle
         case #selector(redo(_:)):
             let um = window?.undoManager
             menuItem.title = (um?.canRedo == true && !(um?.redoActionName.isEmpty ?? true))
-                ? "Повторить: \(um!.redoActionName)" : "Повторить"
+                ? "Redo \(um!.redoActionName)" : "Redo"
             return um?.canRedo == true && isIdle
         case #selector(delete(_:)): return !selection.isEmpty
         case #selector(selectAll(_:)): return !items.isEmpty
@@ -2815,16 +2815,16 @@ extension CanvasView {
 
         case "import_media":
             guard let rawPaths = args["paths"] as? [String], !rawPaths.isEmpty else {
-                return .failure(.init(message: "Параметр 'paths' должен быть непустым массивом путей."))
+                return .failure(.init(message: "Parameter 'paths' must be a non-empty array of file paths."))
             }
             var urls: [URL] = []
             for p in rawPaths {
                 let u = URL(fileURLWithPath: p)
                 guard FileManager.default.fileExists(atPath: u.path) else {
-                    return .failure(.init(message: "Файл не найден: \(p)"))
+                    return .failure(.init(message: "File not found: \(p)"))
                 }
                 guard isVideo(u) else {
-                    return .failure(.init(message: "Неподдерживаемый формат файла: \(p)"))
+                    return .failure(.init(message: "Unsupported file format: \(p)"))
                 }
                 urls.append(u)
             }
@@ -2839,14 +2839,14 @@ extension CanvasView {
             if let tlID = args["timeline_id"] as? String {
                 guard let uuid = UUID(uuidString: tlID),
                       let block = item(with: uuid), block.isTimeline else {
-                    return .failure(.init(message: "Блок Timeline не найден: \(tlID)"))
+                    return .failure(.init(message: "Timeline block not found: \(tlID)"))
                 }
                 x = block.frame.maxX
                 y0 = block.frame.minY
             } else if let afterID = args["after_item_id"] as? String {
                 guard let uuid = UUID(uuidString: afterID),
                       let prev = item(with: uuid) else {
-                    return .failure(.init(message: "Клип не найден: \(afterID)"))
+                    return .failure(.init(message: "Clip not found: \(afterID)"))
                 }
                 x = prev.frame.maxX
                 y0 = prev.frame.minY
@@ -2857,7 +2857,7 @@ extension CanvasView {
                 y0 = Timeline.snap(anchorY - total / 2)
             }
 
-            recordUndo(snapshot(), name: urls.count == 1 ? "Добавление клипа" : "Добавление клипов")
+            recordUndo(snapshot(), name: urls.count == 1 ? "Add Clip" : "Add Clips")
             var created: [CanvasItem] = []
             var newIDs: Set<UUID> = []
             for (i, url) in urls.enumerated() {
@@ -2881,11 +2881,11 @@ extension CanvasView {
 
         case "import_fcpxml":
             guard let path = args["path"] as? String, !path.isEmpty else {
-                return .failure(.init(message: "Параметр 'path' обязателен."))
+                return .failure(.init(message: "Parameter 'path' is required."))
             }
             let url = URL(fileURLWithPath: path)
             guard FileManager.default.fileExists(atPath: url.path) else {
-                return .failure(.init(message: "Файл не найден: \(path)"))
+                return .failure(.init(message: "File not found: \(path)"))
             }
             let anchor: CGPoint?
             if let x = args["x"] as? Double {
@@ -2901,7 +2901,7 @@ extension CanvasView {
             let center = toWorld(viewCenter)
             let cx = (args["x"] as? Double).map { CGFloat($0) } ?? center.x
             let cy = (args["y"] as? Double).map { CGFloat($0) } ?? center.y
-            recordUndo(snapshot(), name: "Добавление timeline")
+            recordUndo(snapshot(), name: "Add Timeline")
             let block = CanvasItem(timelineAt: Timeline.snap(CGPoint(x: cx - size.width / 2, y: cy - size.height / 2)))
             if let title = args["title"] as? String, !title.trimmingCharacters(in: .whitespaces).isEmpty {
                 block.title = title
@@ -2916,26 +2916,26 @@ extension CanvasView {
         case "rename_timeline":
             guard let idStr = args["id"] as? String, let uuid = UUID(uuidString: idStr),
                   let block = item(with: uuid), block.isTimeline else {
-                return .failure(.init(message: "Блок Timeline не найден."))
+                return .failure(.init(message: "Timeline block not found."))
             }
             guard let title = args["title"] as? String else {
-                return .failure(.init(message: "Параметр 'title' обязателен."))
+                return .failure(.init(message: "Parameter 'title' is required."))
             }
-            recordUndo(snapshot(), name: "Переименование timeline")
+            recordUndo(snapshot(), name: "Rename Timeline")
             block.title = title
             noAnimation { updateOverlay() }
             return .success(["timeline": mcpItem(block)])
 
         case "move_items":
             guard let rawIDs = args["ids"] as? [String], !rawIDs.isEmpty else {
-                return .failure(.init(message: "Параметр 'ids' должен быть непустым массивом UUID."))
+                return .failure(.init(message: "Parameter 'ids' must be a non-empty array of UUIDs."))
             }
             let targets = rawIDs.compactMap { UUID(uuidString: $0) }.compactMap { item(with: $0) }
             guard !targets.isEmpty else {
-                return .failure(.init(message: "Не найдено ни одного объекта по указанным ID."))
+                return .failure(.init(message: "No objects found for the specified IDs."))
             }
             let snapToGrid = args["snap_to_grid"] as? Bool ?? false
-            recordUndo(snapshot(), name: "Перемещение")
+            recordUndo(snapshot(), name: "Move")
 
             if let absX = args["x"] as? Double {
                 let first = targets[0]
@@ -2963,27 +2963,27 @@ extension CanvasView {
         case "split_clip":
             guard let idStr = args["id"] as? String, let uuid = UUID(uuidString: idStr),
                   let clip = item(with: uuid), clip.state == .ready else {
-                return .failure(.init(message: "Клип не найден или не готов."))
+                return .failure(.init(message: "Clip not found or not ready."))
             }
             guard let atSec = args["at_seconds"] as? Double else {
-                return .failure(.init(message: "Параметр 'at_seconds' обязателен."))
+                return .failure(.init(message: "Parameter 'at_seconds' is required."))
             }
             let rate = ProjectSettings.shared.frameRate
             let t = rate.quantize(atSec)
             let oneFrame = 1 / rate.fps
             guard t >= oneFrame - 1e-6, clip.duration - t >= oneFrame - 1e-6 else {
-                return .failure(.init(message: "Точка разреза должна быть минимум на 1 кадр от краёв клипа (длительность: \(clip.duration)с)."))
+                return .failure(.init(message: "Split point must be at least 1 frame from the clip edges (duration: \(clip.duration)s)."))
             }
             stopPlayback()
             miniPlayer.detach(itemID: clip.id)
             let undoState = snapshot()
             guard let right = clip.split(at: t),
                   let idx = items.firstIndex(where: { $0 === clip }) else {
-                return .failure(.init(message: "Не удалось разрезать клип."))
+                return .failure(.init(message: "Failed to split clip."))
             }
             items.insert(right, at: idx + 1)
             registry[right.id] = right
-            recordUndo(undoState, name: "Разрез")
+            recordUndo(undoState, name: "Split")
             for i in groups.indices where groups[i].members.contains(clip.id) { groups[i].members.insert(right.id) }
             noAnimation { worldLayer.insertSublayer(right.layer, above: clip.layer) }
             selection = [right.id]
@@ -2996,7 +2996,7 @@ extension CanvasView {
         case "trim_clip":
             guard let idStr = args["id"] as? String, let uuid = UUID(uuidString: idStr),
                   let clip = item(with: uuid), clip.state == .ready else {
-                return .failure(.init(message: "Клип не найден или не готов."))
+                return .failure(.init(message: "Clip not found or not ready."))
             }
             let minDur = 1 / ProjectSettings.shared.frameRate.fps
             var newStart = args["source_start"] as? Double ?? clip.sourceStart
@@ -3005,7 +3005,7 @@ extension CanvasView {
             newDur = max(minDur, min(newDur, max(minDur, clip.fileDuration - newStart)))
             let newMinX = (args["x"] as? Double).map { CGFloat($0) } ?? clip.frame.minX
 
-            recordUndo(snapshot(), name: "Подрезка")
+            recordUndo(snapshot(), name: "Trim")
             stopPlayback()
             miniPlayer.detach(itemID: clip.id)
             clip.trim(sourceStart: newStart, duration: newDur, minX: newMinX)
@@ -3016,12 +3016,12 @@ extension CanvasView {
 
         case "delete_items":
             guard let rawIDs = args["ids"] as? [String], !rawIDs.isEmpty else {
-                return .failure(.init(message: "Параметр 'ids' должен быть непустым массивом UUID."))
+                return .failure(.init(message: "Parameter 'ids' must be a non-empty array of UUIDs."))
             }
             let ids = Set(rawIDs.compactMap { UUID(uuidString: $0) })
             let existing = items.filter { ids.contains($0.id) }
             guard !existing.isEmpty else {
-                return .failure(.init(message: "Объекты не найдены."))
+                return .failure(.init(message: "Objects not found."))
             }
             selection = Set(existing.map(\.id))
             delete(nil)
@@ -3029,7 +3029,7 @@ extension CanvasView {
 
         case "select_items":
             guard let rawIDs = args["ids"] as? [String] else {
-                return .failure(.init(message: "Параметр 'ids' должен быть массивом UUID."))
+                return .failure(.init(message: "Parameter 'ids' must be an array of UUIDs."))
             }
             let valid = Set(rawIDs.compactMap { UUID(uuidString: $0) }.filter { id in items.contains { $0.id == id } })
             selection = valid
@@ -3039,10 +3039,10 @@ extension CanvasView {
         case "detach_audio":
             guard let idStr = args["id"] as? String, let uuid = UUID(uuidString: idStr),
                   let video = item(with: uuid), video.kind == .video else {
-                return .failure(.init(message: "Видеоклип не найден."))
+                return .failure(.init(message: "Video clip not found."))
             }
             guard video.audibleRange != nil else {
-                return .failure(.init(message: "У видеоклипа нет звуковой дорожки."))
+                return .failure(.init(message: "Video clip has no audio track."))
             }
             selection = [video.id]
             detachAudio(nil)
@@ -3057,10 +3057,10 @@ extension CanvasView {
                   let audStr = args["audio_id"] as? String, let audUUID = UUID(uuidString: audStr),
                   let video = item(with: vidUUID), video.kind == .video, video.state == .ready,
                   let audio = item(with: audUUID), audio.kind == .audio, audio.state == .ready else {
-                return .failure(.init(message: "Укажите корректные video_id и audio_id."))
+                return .failure(.init(message: "Provide valid video_id and audio_id."))
             }
             guard video.audibleRange == nil else {
-                return .failure(.init(message: "У видеоклипа уже есть звук."))
+                return .failure(.init(message: "Video clip already has audio."))
             }
             selection = [video.id, audio.id]
             mergeAudio(nil)
@@ -3068,11 +3068,11 @@ extension CanvasView {
 
         case "group_items":
             guard let rawIDs = args["ids"] as? [String], !rawIDs.isEmpty else {
-                return .failure(.init(message: "Параметр 'ids' должен быть непустым массивом UUID."))
+                return .failure(.init(message: "Parameter 'ids' must be a non-empty array of UUIDs."))
             }
             let valid = Set(rawIDs.compactMap { UUID(uuidString: $0) }.filter { item(with: $0)?.isTimeline == false })
             guard !valid.isEmpty else {
-                return .failure(.init(message: "Нет подходящих клипов для группировки."))
+                return .failure(.init(message: "No eligible clips to group."))
             }
             selection = valid
             groupSelection(nil)
@@ -3085,14 +3085,14 @@ extension CanvasView {
 
         case "ungroup_items":
             guard let rawIDs = args["ids"] as? [String], !rawIDs.isEmpty else {
-                return .failure(.init(message: "Параметр 'ids' должен быть непустым массивом UUID."))
+                return .failure(.init(message: "Parameter 'ids' must be a non-empty array of UUIDs."))
             }
             let ids = Set(rawIDs.compactMap { UUID(uuidString: $0) })
             let undoState = snapshot()
             let before = groups.count
             groups.removeAll { ids.contains($0.id) || !$0.members.isDisjoint(with: ids) }
             let removed = before - groups.count
-            if removed > 0 { recordUndo(undoState, name: "Разгруппировка") }
+            if removed > 0 { recordUndo(undoState, name: "Ungroup") }
             dropStaleEditing()
             noAnimation { updateOverlay() }
             return .success(["ungrouped_count": removed])
@@ -3100,7 +3100,7 @@ extension CanvasView {
         case "set_project_settings":
             if let frTitle = args["frame_rate"] as? String {
                 guard let fr = FrameRate.all.first(where: { $0.title == frTitle }) else {
-                    return .failure(.init(message: "Неизвестная частота кадров: \(frTitle)"))
+                    return .failure(.init(message: "Unknown frame rate: \(frTitle)"))
                 }
                 ProjectSettings.shared.frameRate = fr
             }
@@ -3119,7 +3119,7 @@ extension CanvasView {
 
         case "export_timeline":
             guard let outPath = args["output_path"] as? String, !outPath.isEmpty else {
-                return .failure(.init(message: "Параметр 'output_path' обязателен."))
+                return .failure(.init(message: "Parameter 'output_path' is required."))
             }
             let block: CanvasItem?
             if let tlID = args["timeline_id"] as? String, let uuid = UUID(uuidString: tlID) {
@@ -3128,13 +3128,13 @@ extension CanvasView {
                 block = targetBlock(nil)
             }
             guard let timeline = block else {
-                return .failure(.init(message: "Блок Timeline не найден."))
+                return .failure(.init(message: "Timeline block not found."))
             }
             let x0 = timeline.frame.maxX
             let sw = Timeline.secondWidth
             let clips = attachedClips(to: timeline).filter { $0.frame.maxX > x0 + 0.01 }
             guard !clips.isEmpty else {
-                return .failure(.init(message: "К блоку Timeline '\(timeline.name)' не прикреплено видео."))
+                return .failure(.init(message: "No video attached to Timeline block '\(timeline.name)'."))
             }
             stopPlayback()
             let layers = clips.map {
@@ -3159,7 +3159,7 @@ extension CanvasView {
 
         case "undo":
             guard let um = window?.undoManager, um.canUndo, isIdle else {
-                return .failure(.init(message: "Нечего отменять."))
+                return .failure(.init(message: "Nothing to undo."))
             }
             let actionName = um.undoActionName
             um.undo()
@@ -3167,7 +3167,7 @@ extension CanvasView {
 
         case "redo":
             guard let um = window?.undoManager, um.canRedo, isIdle else {
-                return .failure(.init(message: "Нечего повторять."))
+                return .failure(.init(message: "Nothing to redo."))
             }
             let actionName = um.redoActionName
             um.redo()
@@ -3211,7 +3211,7 @@ extension CanvasView {
             } catch let err as MCPError {
                 return .failure(err)
             } catch {
-                return .failure(.init(message: "Ошибка скачивания модели: \(error.localizedDescription)"))
+                return .failure(.init(message: "Failed to download model: \(error.localizedDescription)"))
             }
 
         case "transcribe_clip":
@@ -3222,7 +3222,7 @@ extension CanvasView {
             if let idStr = args["id"] as? String, !idStr.isEmpty {
                 guard let uuid = UUID(uuidString: idStr),
                       let clip = item(with: uuid), !clip.isTimeline else {
-                    return .failure(.init(message: "Клип не найден: \(idStr)"))
+                    return .failure(.init(message: "Clip not found: \(idStr)"))
                 }
                 targetClip = clip
                 url = clip.url
@@ -3233,10 +3233,10 @@ extension CanvasView {
             } else if let path = args["path"] as? String, !path.isEmpty {
                 url = URL(fileURLWithPath: path)
             } else {
-                return .failure(.init(message: "Укажите 'id' клипа или 'path' к файлу."))
+                return .failure(.init(message: "Provide a clip 'id' or a file 'path'."))
             }
             guard FileManager.default.fileExists(atPath: url.path) else {
-                return .failure(.init(message: "Файл не найден: \(url.path)"))
+                return .failure(.init(message: "File not found: \(url.path)"))
             }
             let language = args["language"] as? String
             let modelID = args["model_id"] as? String
@@ -3261,7 +3261,7 @@ extension CanvasView {
             } catch let err as MCPError {
                 return .failure(err)
             } catch {
-                return .failure(.init(message: "Ошибка транскрипции: \(error.localizedDescription)"))
+                return .failure(.init(message: "Transcription failed: \(error.localizedDescription)"))
             }
 
         case "render_contact_sheet":
@@ -3271,7 +3271,7 @@ extension CanvasView {
             if let idStr = args["id"] as? String, !idStr.isEmpty {
                 guard let uuid = UUID(uuidString: idStr),
                       let clip = item(with: uuid), !clip.isTimeline, clip.kind == .video else {
-                    return .failure(.init(message: "Видеоклип не найден: \(idStr)"))
+                    return .failure(.init(message: "Video clip not found: \(idStr)"))
                 }
                 url = clip.url
                 if clip.state == .ready, clip.duration > 0 {
@@ -3281,10 +3281,10 @@ extension CanvasView {
             } else if let path = args["path"] as? String, !path.isEmpty {
                 url = URL(fileURLWithPath: path)
             } else {
-                return .failure(.init(message: "Укажите 'id' видеоклипа или 'path' к видеофайлу."))
+                return .failure(.init(message: "Provide a video clip 'id' or a video file 'path'."))
             }
             guard FileManager.default.fileExists(atPath: url.path) else {
-                return .failure(.init(message: "Файл не найден: \(url.path)"))
+                return .failure(.init(message: "File not found: \(url.path)"))
             }
             let frameCount = (args["frame_count"] as? Int) ?? (args["frame_count"] as? Double).map(Int.init) ?? 6
             let tileWidth = (args["tile_width"] as? Int) ?? (args["tile_width"] as? Double).map(Int.init) ?? 320
@@ -3310,7 +3310,7 @@ extension CanvasView {
             } catch let err as MCPError {
                 return .failure(err)
             } catch {
-                return .failure(.init(message: "Ошибка создания контакт-листа: \(error.localizedDescription)"))
+                return .failure(.init(message: "Failed to render contact sheet: \(error.localizedDescription)"))
             }
 
         case "zoom_to_fit":
@@ -3318,7 +3318,7 @@ extension CanvasView {
             return .success(["scale": Double(scale), "offset": ["x": Double(offset.x), "y": Double(offset.y)]])
 
         default:
-            return .failure(.init(message: "Неизвестный инструмент: \(name)"))
+            return .failure(.init(message: "Unknown tool: \(name)"))
         }
     }
 
@@ -3414,18 +3414,18 @@ extension CanvasView {
                 if !missing.isEmpty, let window = self.window {
                     let alert = NSAlert()
                     alert.alertStyle = .informational
-                    alert.messageText = "FCPXML импортирован, но часть файлов не найдена"
+                    alert.messageText = "FCPXML Imported with Missing Files"
                     let imported = info["imported_count"] as? Int ?? 0
                     let preview = missing.prefix(6).joined(separator: "\n")
-                    let tail = missing.count > 6 ? "\n…и ещё \(missing.count - 6)" : ""
-                    alert.informativeText = "Загружено клипов: \(imported). Не найдено на диске: \(missing.count).\n\n\(preview)\(tail)"
+                    let tail = missing.count > 6 ? "\n…and \(missing.count - 6) more" : ""
+                    alert.informativeText = "Loaded clips: \(imported). Missing on disk: \(missing.count).\n\n\(preview)\(tail)"
                     alert.beginSheetModal(for: window, completionHandler: nil)
                 }
             case .failure(let err):
                 if let window = self.window {
                     let alert = NSAlert()
                     alert.alertStyle = .warning
-                    alert.messageText = "Не удалось импортировать FCPXML"
+                    alert.messageText = "Failed to Import FCPXML"
                     alert.informativeText = err.message
                     alert.beginSheetModal(for: window, completionHandler: nil)
                 }
@@ -3438,7 +3438,7 @@ extension CanvasView {
         do {
             project = try FCPXMLImporter.parse(url: url)
         } catch {
-            return .failure(.init(message: "Ошибка разбора FCPXML: \(error.localizedDescription)"))
+            return .failure(.init(message: "Failed to parse FCPXML: \(error.localizedDescription)"))
         }
 
         if applyFrameRate, let rate = project.frameRate {
@@ -3447,7 +3447,7 @@ extension CanvasView {
 
         let size = CanvasItem.timelineSize
         let center = anchor ?? toWorld(viewCenter)
-        recordUndo(snapshot(), name: "Импорт FCPXML")
+        recordUndo(snapshot(), name: "Import FCPXML")
 
         let blockOrigin = Timeline.snap(CGPoint(x: center.x - size.width / 2, y: center.y - size.height / 2))
         let block = CanvasItem(timelineAt: blockOrigin)
@@ -3485,8 +3485,8 @@ extension CanvasView {
             pendingLoad.append((item, clip, clipX))
         }
 
-        // Грузим только метаданные (без синхронного декодирования 70+ постеров —
-        // видимые кадры ленты подгрузятся сами через updateFilmstrips()).
+        // Load metadata only (without synchronously decoding 70+ posters —
+        // visible filmstrip frames will load automatically via updateFilmstrips()).
         for entry in pendingLoad {
             await entry.item.load(skipPoster: true)
             if entry.item.state == .ready {

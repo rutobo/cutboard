@@ -1,7 +1,7 @@
 import Foundation
 import CoreGraphics
 
-/// Формат сохранения проекта Cutboard (`.cutboard`, JSON).
+/// Cutboard project save format (`.cutboard`, JSON).
 struct CutboardProjectFile: Codable {
     struct Rect: Codable {
         var x: Double
@@ -34,7 +34,7 @@ struct CutboardProjectFile: Codable {
 
     struct Item: Codable {
         var id: UUID
-        /// `"video"`, `"audio"` или `"timeline"`.
+        /// `"video"`, `"audio"`, or `"timeline"`.
         var kind: String
         var urlPath: String?
         var title: String?
