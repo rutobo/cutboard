@@ -64,6 +64,6 @@ struct CutboardProjectFile: Codable {
 
 extension TranscriptSegment: Equatable {
     static func == (lhs: TranscriptSegment, rhs: TranscriptSegment) -> Bool {
-        lhs.start == rhs.start && lhs.end == rhs.end && lhs.text == rhs.text
+        lhs.start == rhs.start && lhs.end == rhs.end && lhs.text == rhs.text && lhs.words == rhs.words
     }
 }

@@ -17,6 +17,15 @@ extension CanvasView {
         return nil
     }
 
+    private func boolArg(_ args: [String: Any], _ key: String) -> Bool? {
+        guard let raw = args[key] else { return nil }
+        if let n = raw as? NSNumber {
+            guard CFGetTypeID(n) == CFBooleanGetTypeID() else { return nil }
+            return n.boolValue
+        }
+        return raw as? Bool
+    }
+
     func handleMCPTool(name: String, args: [String: Any]) async -> Result<[String: Any], MCPError> {
         if activeTransaction != nil && name != "commit_transaction" && name != "rollback_transaction" {
             resetTransactionTimeout()
@@ -968,6 +977,7 @@ extension CanvasView {
             let language = args["language"] as? String
             let modelID = args["model_id"] as? String
             let autoDownload = args["auto_download"] as? Bool ?? false
+            let wordTimestamps = args["word_timestamps"] as? Bool ?? true
             do {
                 let out = try await WhisperModelManager.shared.transcribe(
                     url: url,
@@ -975,19 +985,22 @@ extension CanvasView {
                     duration: durSec,
                     language: language,
                     modelID: modelID,
-                    autoDownload: autoDownload
+                    autoDownload: autoDownload,
+                    wordTimestamps: wordTimestamps
                 )
                 let before = snapshot()
                 applySubtitles(out.segments, to: targetClip, matchingURL: targetClip == nil ? url : nil)
                 if before != snapshot() {
                     recordUndo(before, name: "Transcribe")
                 }
+                let hasWordTimestamps = out.segments.contains { !($0.words?.isEmpty ?? true) }
                 return .success([
                     "model": out.model,
                     "language": out.language,
                     "text": out.text,
                     "subtitles_applied": true,
-                    "segments": out.segments.map { ["start": $0.start, "end": $0.end, "text": $0.text] },
+                    "has_word_timestamps": hasWordTimestamps,
+                    "segments": out.segments.map { mcpTranscriptSegment($0, includeWords: wordTimestamps) },
                 ])
             } catch let err as MCPError {
                 return .failure(err)
@@ -995,19 +1008,33 @@ extension CanvasView {
                 return .failure(.init(message: "Transcription failed: \(error.localizedDescription)"))
             }
 
+        case "get_transcript":
+            return mcpGetTranscript(args)
+
+        case "search_transcript":
+            return mcpSearchTranscript(args)
+
+        case "analyze_audio":
+            return await mcpAnalyzeAudio(args)
+
+        case "detect_scenes":
+            return await mcpDetectScenes(args)
+
         case "render_contact_sheet":
             let url: URL
-            var startSec: Double = 0
-            var durSec: Double? = nil
+            var clipStart: Double = 0
+            var clipDur: Double? = nil
+            var isClipTarget = false
             if let idStr = args["id"] as? String, !idStr.isEmpty {
                 guard let uuid = UUID(uuidString: idStr),
                       let clip = item(with: uuid), !clip.isTimeline, clip.kind == .video else {
                     return .failure(.init(message: "Video clip not found: \(idStr)"))
                 }
+                isClipTarget = true
                 url = clip.url
                 if clip.state == .ready, clip.duration > 0 {
-                    startSec = clip.sourceStart
-                    durSec = clip.duration
+                    clipStart = clip.sourceStart
+                    clipDur = clip.duration
                 }
             } else if let path = args["path"] as? String, !path.isEmpty {
                 url = URL(fileURLWithPath: path)
@@ -1017,15 +1044,94 @@ extension CanvasView {
             guard FileManager.default.fileExists(atPath: url.path) else {
                 return .failure(.init(message: "File not found: \(url.path)"))
             }
-            let frameCount = (args["frame_count"] as? Int) ?? (args["frame_count"] as? Double).map(Int.init) ?? 6
-            let tileWidth = (args["tile_width"] as? Int) ?? (args["tile_width"] as? Double).map(Int.init) ?? 320
-            let columns = (args["columns"] as? Int) ?? (args["columns"] as? Double).map(Int.init) ?? 3
+
+            let timeSpace = (args["time_space"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased() ?? "source"
+            guard timeSpace == "source" || timeSpace == "clip" else {
+                return .failure(.init(message: "Invalid 'time_space': expected 'source' or 'clip'."))
+            }
+
+            var explicitTimestamps: [Double]? = nil
+            if let rawTs = args["timestamps"] {
+                guard let arr = rawTs as? [Any], !arr.isEmpty else {
+                    return .failure(.init(message: "'timestamps' must be a non-empty array of numbers."))
+                }
+                var parsed: [Double] = []
+                parsed.reserveCapacity(arr.count)
+                for elem in arr {
+                    if let n = elem as? NSNumber {
+                        guard CFGetTypeID(n) != CFBooleanGetTypeID() else {
+                            return .failure(.init(message: "'timestamps' must contain only finite numbers."))
+                        }
+                        let d = n.doubleValue
+                        guard d.isFinite else {
+                            return .failure(.init(message: "'timestamps' must contain only finite numbers."))
+                        }
+                        parsed.append(d)
+                    } else if let d = elem as? Double, d.isFinite {
+                        parsed.append(d)
+                    } else if let i = elem as? Int {
+                        parsed.append(Double(i))
+                    } else {
+                        return .failure(.init(message: "'timestamps' must contain only finite numbers."))
+                    }
+                }
+                explicitTimestamps = parsed
+            }
+
+            let startArg = doubleArg(args, "start")
+            if args["start"] != nil && startArg == nil {
+                return .failure(.init(message: "'start' must be a finite number."))
+            }
+            let durArg = doubleArg(args, "duration")
+            if args["duration"] != nil {
+                guard let d = durArg, d > 0 else {
+                    return .failure(.init(message: "'duration' must be a positive number."))
+                }
+            }
+
+            var startSec: Double = 0
+            var durSec: Double? = nil
+            var mappedTimestamps: [Double]? = nil
+
+            if isClipTarget {
+                if let ts = explicitTimestamps {
+                    mappedTimestamps = (timeSpace == "clip") ? ts.map { clipStart + $0 } : ts
+                } else {
+                    if let s = startArg {
+                        startSec = (timeSpace == "clip") ? (clipStart + s) : s
+                    } else {
+                        startSec = clipStart
+                    }
+                    if let d = durArg {
+                        durSec = d
+                    } else if startArg != nil {
+                        if let cd = clipDur, startSec < clipStart + cd {
+                            durSec = max(0.05, (clipStart + cd) - startSec)
+                        } else {
+                            durSec = nil
+                        }
+                    } else {
+                        durSec = clipDur
+                    }
+                }
+            } else {
+                startSec = startArg ?? 0
+                durSec = durArg
+                mappedTimestamps = explicitTimestamps
+            }
+
+            let frameCount = intArg(args, "frame_count") ?? 6
+            let tileWidth = intArg(args, "tile_width") ?? 320
+            let columns = intArg(args, "columns") ?? 3
             let outputPath = args["output_path"] as? String
             do {
                 let out = try await ContactSheetRenderer.render(
                     url: url,
                     start: startSec,
                     duration: durSec,
+                    timestamps: mappedTimestamps,
                     frameCount: frameCount,
                     tileWidth: tileWidth,
                     columns: columns,
@@ -1037,6 +1143,7 @@ extension CanvasView {
                     "height": out.height,
                     "frame_count": out.frameCount,
                     "timestamps": out.timestamps,
+                    "time_space": "source",
                 ])
             } catch let err as MCPError {
                 return .failure(err)
@@ -1051,6 +1158,859 @@ extension CanvasView {
         default:
             return .failure(.init(message: "Unknown tool: \(name)"))
         }
+    }
+
+    // MARK: - Audio & Scene Analysis Helpers (MCP)
+
+    private func mcpAnalyzeAudio(_ args: [String: Any]) async -> Result<[String: Any], MCPError> {
+        let audioURL: URL
+        var targetClip: CanvasItem? = nil
+        var clipAudioStart: Double = 0
+        var clipAudioDuration: Double? = nil
+        var ownerBlock: CanvasItem? = nil
+        var ownerLayer: Int? = nil
+        var clipTimelineStart: Double? = nil
+        var timelineOffset: Double? = nil
+
+        if let idStr = args["id"] as? String, !idStr.isEmpty {
+            guard let uuid = UUID(uuidString: idStr),
+                  let clip = item(with: uuid), !clip.isTimeline else {
+                return .failure(.init(message: "Clip not found: \(idStr)"))
+            }
+            guard clip.state == .ready else {
+                return .failure(.init(message: "Clip is not ready."))
+            }
+            guard let linked = clip.audio else {
+                return .failure(.init(message: "Clip has no linked audio track."))
+            }
+            let a0 = max(0.0, linked.rangeStart - linked.zero)
+            let a1 = min(clip.duration, linked.rangeEnd - linked.zero)
+            guard a1 > a0 + 1e-4 else {
+                return .failure(.init(message: "Clip has no audible audio in its current trimmed range."))
+            }
+            targetClip = clip
+            audioURL = linked.url
+            clipAudioStart = linked.zero + a0
+            clipAudioDuration = a1 - a0
+            if let block = ownerTimeline(of: clip) {
+                let tlStart = Double((clip.frame.minX - block.frame.maxX) / Timeline.secondWidth)
+                ownerBlock = block
+                ownerLayer = inferLayer(of: clip, on: block)
+                clipTimelineStart = tlStart
+                timelineOffset = tlStart - linked.zero
+            }
+        } else if let path = args["path"] as? String, !path.isEmpty {
+            audioURL = URL(fileURLWithPath: path)
+        } else {
+            return .failure(.init(message: "Provide a clip 'id' or a file 'path'."))
+        }
+
+        guard FileManager.default.fileExists(atPath: audioURL.path) else {
+            return .failure(.init(message: "File not found: \(audioURL.path)"))
+        }
+
+        func validatedDouble(_ key: String) -> Result<Double?, MCPError> {
+            guard let raw = args[key], !(raw is NSNull) else { return .success(nil) }
+            guard let val = doubleArg(args, key) else {
+                return .failure(.init(message: "'\(key)' must be a finite number."))
+            }
+            return .success(val)
+        }
+
+        let startArg: Double?
+        let durArg: Double?
+        let silenceThresholdArg: Double?
+        let minSilenceArg: Double?
+        let minSpeechArg: Double?
+        let windowMsArg: Double?
+
+        switch validatedDouble("start") {
+        case .success(let v): startArg = v
+        case .failure(let e): return .failure(e)
+        }
+        switch validatedDouble("duration") {
+        case .success(let v):
+            if let d = v, d <= 0 {
+                return .failure(.init(message: "'duration' must be a positive number."))
+            }
+            durArg = v
+        case .failure(let e): return .failure(e)
+        }
+        switch validatedDouble("silence_threshold_db") {
+        case .success(let v): silenceThresholdArg = v
+        case .failure(let e): return .failure(e)
+        }
+        switch validatedDouble("min_silence_duration") {
+        case .success(let v): minSilenceArg = v
+        case .failure(let e): return .failure(e)
+        }
+        switch validatedDouble("min_speech_duration") {
+        case .success(let v): minSpeechArg = v
+        case .failure(let e): return .failure(e)
+        }
+        switch validatedDouble("window_ms") {
+        case .success(let v): windowMsArg = v
+        case .failure(let e): return .failure(e)
+        }
+
+        let detectBeats = boolArg(args, "detect_beats") ?? false
+        let includeEnvelope = boolArg(args, "include_envelope") ?? false
+
+        let resolvedStart: Double
+        let resolvedDuration: Double?
+        if targetClip != nil {
+            resolvedStart = startArg ?? clipAudioStart
+            if let d = durArg {
+                resolvedDuration = d
+            } else if startArg != nil {
+                if let cd = clipAudioDuration, resolvedStart < clipAudioStart + cd {
+                    resolvedDuration = max(0.05, (clipAudioStart + cd) - resolvedStart)
+                } else {
+                    resolvedDuration = nil
+                }
+            } else {
+                resolvedDuration = clipAudioDuration
+            }
+        } else {
+            resolvedStart = startArg ?? 0
+            resolvedDuration = durArg
+        }
+
+        var options = AudioAnalyzer.Options()
+        options.start = resolvedStart
+        options.duration = resolvedDuration
+        if let v = silenceThresholdArg { options.silenceThresholdDB = v }
+        if let v = minSilenceArg { options.minSilenceDuration = v }
+        if let v = minSpeechArg { options.minSpeechDuration = v }
+        if let v = windowMsArg { options.windowMs = v }
+        options.detectBeats = detectBeats
+        options.includeEnvelope = includeEnvelope
+
+        do {
+            let out = try await AudioAnalyzer.analyze(url: audioURL, options: options)
+
+            let speechPayload: [[String: Any]] = out.speechIntervals.map { iv in
+                var d: [String: Any] = [
+                    "start": iv.start,
+                    "end": iv.end,
+                    "duration": iv.duration,
+                    "mean_db": iv.meanDB,
+                    "peak_db": iv.peakDB,
+                ]
+                if let offset = timelineOffset {
+                    d["timeline_start"] = round3(iv.start + offset)
+                    d["timeline_end"] = round3(iv.end + offset)
+                }
+                return d
+            }
+
+            let silencePayload: [[String: Any]] = out.silenceIntervals.map { iv in
+                var d: [String: Any] = [
+                    "start": iv.start,
+                    "end": iv.end,
+                    "duration": iv.duration,
+                    "mean_db": iv.meanDB,
+                ]
+                if let offset = timelineOffset {
+                    d["timeline_start"] = round3(iv.start + offset)
+                    d["timeline_end"] = round3(iv.end + offset)
+                }
+                return d
+            }
+
+            let totalSpeech = round3(out.speechIntervals.reduce(0.0) { $0 + $1.duration })
+            let totalSilence = round3(out.silenceIntervals.reduce(0.0) { $0 + $1.duration })
+
+            var result: [String: Any] = [
+                "audio_url": audioURL.path,
+                "source_start": out.sourceStart,
+                "duration": out.duration,
+                "sample_rate": out.sampleRate,
+                "mean_db": out.meanDB,
+                "peak_db": out.peakDB,
+                "noise_floor_db": out.noiseFloorDB,
+                "silence_ratio": out.silenceRatio,
+                "speech_intervals": speechPayload,
+                "silence_intervals": silencePayload,
+                "summary": [
+                    "speech_interval_count": out.speechIntervals.count,
+                    "silence_interval_count": out.silenceIntervals.count,
+                    "total_speech_seconds": totalSpeech,
+                    "total_silence_seconds": totalSilence,
+                ],
+            ]
+
+            if let clip = targetClip {
+                result["clip_id"] = clip.id.uuidString
+                result["clip_name"] = clip.name
+            }
+            if let block = ownerBlock, let layer = ownerLayer, let ts = clipTimelineStart {
+                result["timeline_id"] = block.id.uuidString
+                result["layer"] = layer
+                result["timeline_start_seconds"] = round3(ts)
+            }
+
+            if detectBeats {
+                let beatsPayload: [[String: Any]] = (out.beats ?? []).map { t in
+                    var d: [String: Any] = ["time": t]
+                    if let offset = timelineOffset {
+                        d["timeline_time"] = round3(t + offset)
+                    }
+                    return d
+                }
+                let peaksPayload: [[String: Any]] = (out.peaks ?? []).map { p in
+                    var d: [String: Any] = ["time": p.time, "db": p.db]
+                    if let offset = timelineOffset {
+                        d["timeline_time"] = round3(p.time + offset)
+                    }
+                    return d
+                }
+                result["beats"] = beatsPayload
+                result["estimated_bpm"] = out.estimatedBPM ?? NSNull()
+                result["peaks"] = peaksPayload
+            }
+
+            if includeEnvelope {
+                let envPayload: [[String: Any]] = (out.envelope ?? []).map { e in
+                    var d: [String: Any] = [
+                        "time": e.time,
+                        "rms_db": e.rmsDB,
+                        "peak_db": e.peakDB,
+                    ]
+                    if let offset = timelineOffset {
+                        d["timeline_time"] = round3(e.time + offset)
+                    }
+                    return d
+                }
+                result["envelope"] = envPayload
+            }
+
+            return .success(result)
+        } catch let err as MCPError {
+            return .failure(err)
+        } catch {
+            return .failure(.init(message: "Audio analysis failed: \(error.localizedDescription)"))
+        }
+    }
+
+    private func mcpDetectScenes(_ args: [String: Any]) async -> Result<[String: Any], MCPError> {
+        let videoURL: URL
+        var targetClip: CanvasItem? = nil
+        var clipStart: Double = 0
+        var clipDuration: Double? = nil
+        var ownerBlock: CanvasItem? = nil
+        var ownerLayer: Int? = nil
+        var clipTimelineStart: Double? = nil
+        var timelineOffset: Double? = nil
+
+        if let idStr = args["id"] as? String, !idStr.isEmpty {
+            guard let uuid = UUID(uuidString: idStr),
+                  let clip = item(with: uuid), !clip.isTimeline, clip.kind == .video else {
+                return .failure(.init(message: "Video clip not found: \(idStr)"))
+            }
+            guard clip.state == .ready else {
+                return .failure(.init(message: "Video clip is not ready."))
+            }
+            targetClip = clip
+            videoURL = clip.url
+            if clip.duration > 0 {
+                clipStart = clip.sourceStart
+                clipDuration = clip.duration
+            }
+            if let block = ownerTimeline(of: clip) {
+                let tlStart = Double((clip.frame.minX - block.frame.maxX) / Timeline.secondWidth)
+                ownerBlock = block
+                ownerLayer = inferLayer(of: clip, on: block)
+                clipTimelineStart = tlStart
+                timelineOffset = tlStart - clip.sourceStart
+            }
+        } else if let path = args["path"] as? String, !path.isEmpty {
+            videoURL = URL(fileURLWithPath: path)
+        } else {
+            return .failure(.init(message: "Provide a video clip 'id' or a video file 'path'."))
+        }
+
+        guard FileManager.default.fileExists(atPath: videoURL.path) else {
+            return .failure(.init(message: "File not found: \(videoURL.path)"))
+        }
+
+        func validatedDouble(_ key: String) -> Result<Double?, MCPError> {
+            guard let raw = args[key], !(raw is NSNull) else { return .success(nil) }
+            guard let val = doubleArg(args, key) else {
+                return .failure(.init(message: "'\(key)' must be a finite number."))
+            }
+            return .success(val)
+        }
+
+        let startArg: Double?
+        let durArg: Double?
+        let sampleFPSArg: Double?
+        let thresholdArg: Double?
+        let minSceneArg: Double?
+        let blackLumaArg: Double?
+        let blurArg: Double?
+        let shakeArg: Double?
+
+        switch validatedDouble("start") {
+        case .success(let v): startArg = v
+        case .failure(let e): return .failure(e)
+        }
+        switch validatedDouble("duration") {
+        case .success(let v):
+            if let d = v, d <= 0 {
+                return .failure(.init(message: "'duration' must be a positive number."))
+            }
+            durArg = v
+        case .failure(let e): return .failure(e)
+        }
+        switch validatedDouble("sample_fps") {
+        case .success(let v): sampleFPSArg = v
+        case .failure(let e): return .failure(e)
+        }
+        switch validatedDouble("threshold") {
+        case .success(let v): thresholdArg = v
+        case .failure(let e): return .failure(e)
+        }
+        switch validatedDouble("min_scene_duration") {
+        case .success(let v): minSceneArg = v
+        case .failure(let e): return .failure(e)
+        }
+        switch validatedDouble("black_luma_threshold") {
+        case .success(let v): blackLumaArg = v
+        case .failure(let e): return .failure(e)
+        }
+        switch validatedDouble("blur_threshold") {
+        case .success(let v): blurArg = v
+        case .failure(let e): return .failure(e)
+        }
+        switch validatedDouble("shake_threshold") {
+        case .success(let v): shakeArg = v
+        case .failure(let e): return .failure(e)
+        }
+
+        let detectDefects = boolArg(args, "detect_defects") ?? true
+
+        let resolvedStart: Double
+        let resolvedDuration: Double?
+        if targetClip != nil {
+            resolvedStart = startArg ?? clipStart
+            if let d = durArg {
+                resolvedDuration = d
+            } else if startArg != nil {
+                if let cd = clipDuration, resolvedStart < clipStart + cd {
+                    resolvedDuration = max(0.05, (clipStart + cd) - resolvedStart)
+                } else {
+                    resolvedDuration = nil
+                }
+            } else {
+                resolvedDuration = clipDuration
+            }
+        } else {
+            resolvedStart = startArg ?? 0
+            resolvedDuration = durArg
+        }
+
+        var options = SceneDetector.Options()
+        options.start = resolvedStart
+        options.duration = resolvedDuration
+        if let v = sampleFPSArg { options.sampleFPS = v }
+        if let v = thresholdArg { options.threshold = v }
+        if let v = minSceneArg { options.minSceneDuration = v }
+        options.detectDefects = detectDefects
+        if let v = blackLumaArg { options.blackLumaThreshold = v }
+        if let v = blurArg { options.blurThreshold = v }
+        if let v = shakeArg { options.shakeThreshold = v }
+
+        do {
+            let out = try await SceneDetector.detect(url: videoURL, options: options)
+
+            func defectDict(_ span: SceneDetector.DefectSpan) -> [String: Any] {
+                var d: [String: Any] = [
+                    "start": span.start,
+                    "end": span.end,
+                    "duration": span.duration,
+                    "metric": span.metric,
+                ]
+                if let offset = timelineOffset {
+                    d["timeline_start"] = round3(span.start + offset)
+                    d["timeline_end"] = round3(span.end + offset)
+                }
+                return d
+            }
+
+            let scenesPayload: [[String: Any]] = out.scenes.map { sc in
+                var d: [String: Any] = [
+                    "index": sc.index,
+                    "start": sc.start,
+                    "end": sc.end,
+                    "duration": sc.duration,
+                    "cut_score": sc.cutScore ?? NSNull(),
+                    "mean_luma": sc.meanLuma,
+                    "sharpness": sc.sharpness,
+                    "stability": sc.stability,
+                    "defects": sc.defects,
+                ]
+                if let offset = timelineOffset {
+                    d["timeline_start"] = round3(sc.start + offset)
+                    d["timeline_end"] = round3(sc.end + offset)
+                }
+                return d
+            }
+
+            let cutsPayload: [[String: Any]] = out.cuts.map { c in
+                var d: [String: Any] = [
+                    "time": c.time,
+                    "score": c.score,
+                ]
+                if let offset = timelineOffset {
+                    d["timeline_time"] = round3(c.time + offset)
+                }
+                return d
+            }
+
+            let hasDefects = !out.blackFrames.isEmpty || !out.blurrySegments.isEmpty || !out.shakySegments.isEmpty
+
+            var result: [String: Any] = [
+                "url": videoURL.path,
+                "source_start": out.sourceStart,
+                "duration": out.duration,
+                "sample_fps": out.sampleFPS,
+                "sampled_frames": out.sampledFrames,
+                "scenes": scenesPayload,
+                "cuts": cutsPayload,
+                "defects": [
+                    "black_frames": out.blackFrames.map(defectDict),
+                    "blurry_segments": out.blurrySegments.map(defectDict),
+                    "shaky_segments": out.shakySegments.map(defectDict),
+                ],
+                "summary": [
+                    "scene_count": out.scenes.count,
+                    "cut_count": out.cuts.count,
+                    "has_defects": hasDefects,
+                    "black_span_count": out.blackFrames.count,
+                    "blurry_span_count": out.blurrySegments.count,
+                    "shaky_span_count": out.shakySegments.count,
+                ],
+            ]
+
+            if let clip = targetClip {
+                result["clip_id"] = clip.id.uuidString
+                result["clip_name"] = clip.name
+            }
+            if let block = ownerBlock, let layer = ownerLayer, let ts = clipTimelineStart {
+                result["timeline_id"] = block.id.uuidString
+                result["layer"] = layer
+                result["timeline_start_seconds"] = round3(ts)
+            }
+
+            return .success(result)
+        } catch let err as MCPError {
+            return .failure(err)
+        } catch {
+            return .failure(.init(message: "Scene detection failed: \(error.localizedDescription)"))
+        }
+    }
+
+    // MARK: - Transcript Helpers (MCP)
+
+    private func round3(_ v: Double) -> Double {
+        (v * 1000).rounded() / 1000
+    }
+
+    private func mcpTranscriptSegment(
+        _ seg: TranscriptSegment,
+        includeWords: Bool,
+        timelineOffset: Double? = nil,
+        activeWindow: (start: Double, end: Double)? = nil
+    ) -> [String: Any] {
+        var dict: [String: Any] = [
+            "start": round3(seg.start),
+            "end": round3(seg.end),
+            "text": seg.text,
+        ]
+        if let offset = timelineOffset {
+            dict["timeline_start"] = round3(seg.start + offset)
+            dict["timeline_end"] = round3(seg.end + offset)
+        }
+        if includeWords, let rawWords = seg.words, !rawWords.isEmpty {
+            let words: [TranscriptWord]
+            if let win = activeWindow {
+                words = rawWords.filter { $0.end > win.start && $0.start < win.end }
+            } else {
+                words = rawWords
+            }
+            if !words.isEmpty {
+                dict["words"] = words.map { w -> [String: Any] in
+                    var wd: [String: Any] = [
+                        "word": w.word,
+                        "start": round3(w.start),
+                        "end": round3(w.end),
+                    ]
+                    if let prob = w.probability {
+                        wd["probability"] = round3(prob)
+                    }
+                    if let offset = timelineOffset {
+                        wd["timeline_start"] = round3(w.start + offset)
+                        wd["timeline_end"] = round3(w.end + offset)
+                    }
+                    return wd
+                }
+            }
+        }
+        return dict
+    }
+
+    private func mcpGetTranscript(_ args: [String: Any]) -> Result<[String: Any], MCPError> {
+        let clipIDStr = (args["id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let timelineIDStr = (args["timeline_id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        if clipIDStr != nil && timelineIDStr != nil {
+            return .failure(.init(message: "Provide either 'id' or 'timeline_id', not both."))
+        }
+        let includeWords = args["include_words"] as? Bool ?? true
+        let includeTrimmed = args["include_trimmed"] as? Bool ?? false
+
+        if let idStr = clipIDStr {
+            guard let uuid = UUID(uuidString: idStr),
+                  let clip = item(with: uuid), !clip.isTimeline else {
+                return .failure(.init(message: "Clip not found: \(idStr)"))
+            }
+            let activeStart = clip.sourceStart
+            let activeEnd = clip.sourceStart + clip.duration
+            let filteredSegments: [TranscriptSegment]
+            if includeTrimmed {
+                filteredSegments = clip.subtitles
+            } else {
+                filteredSegments = clip.subtitles.filter { $0.end > activeStart && $0.start < activeEnd }
+            }
+            let owner = ownerTimeline(of: clip)
+            let tlStart: Double? = owner.map { Double((clip.frame.minX - $0.frame.maxX) / Timeline.secondWidth) }
+            let tlOffset: Double? = tlStart.map { $0 - clip.sourceStart }
+            let activeWin: (Double, Double)? = includeTrimmed ? nil : (activeStart, activeEnd)
+
+            var result: [String: Any] = [
+                "clip_id": clip.id.uuidString,
+                "clip_name": clip.name,
+                "url": clip.url.path,
+                "source_start_seconds": round3(clip.sourceStart),
+                "duration_seconds": round3(clip.duration),
+                "has_transcript": !clip.subtitles.isEmpty,
+                "has_word_timestamps": clip.subtitles.contains { !($0.words?.isEmpty ?? true) },
+                "text": filteredSegments.map(\.text).joined(separator: " "),
+                "segments": filteredSegments.map {
+                    mcpTranscriptSegment($0, includeWords: includeWords, timelineOffset: tlOffset, activeWindow: activeWin)
+                },
+            ]
+            if let block = owner, let ts = tlStart {
+                result["timeline_id"] = block.id.uuidString
+                result["layer"] = inferLayer(of: clip, on: block)
+                result["timeline_start_seconds"] = round3(ts)
+            }
+            return .success(result)
+        }
+
+        if let tlStr = timelineIDStr {
+            guard let uuid = UUID(uuidString: tlStr),
+                  let block = item(with: uuid), block.isTimeline else {
+                return .failure(.init(message: "Timeline not found: \(tlStr)"))
+            }
+            let allAttached = attachedClips(to: block)
+            let transcribed = allAttached
+                .filter { !$0.subtitles.isEmpty }
+                .sorted { a, b in
+                    if a.frame.minX != b.frame.minX { return a.frame.minX < b.frame.minX }
+                    return a.frame.minY < b.frame.minY
+                }
+
+            var tlSegments: [[String: Any]] = []
+            var textParts: [String] = []
+            for clip in transcribed {
+                let clipTlStart = Double((clip.frame.minX - block.frame.maxX) / Timeline.secondWidth)
+                let clipTlEnd = clipTlStart + clip.duration
+                let activeStart = clip.sourceStart
+                let activeEnd = clip.sourceStart + clip.duration
+                let layer = inferLayer(of: clip, on: block)
+
+                for seg in clip.subtitles where seg.end > activeStart && seg.start < activeEnd {
+                    let segTlStart = max(clipTlStart, min(clipTlEnd, clipTlStart + (seg.start - activeStart)))
+                    let segTlEnd = max(segTlStart, min(clipTlEnd, clipTlStart + (seg.end - activeStart)))
+                    var entry: [String: Any] = [
+                        "clip_id": clip.id.uuidString,
+                        "clip_name": clip.name,
+                        "layer": layer,
+                        "source_start": round3(seg.start),
+                        "source_end": round3(seg.end),
+                        "timeline_start": round3(segTlStart),
+                        "timeline_end": round3(segTlEnd),
+                        "text": seg.text,
+                    ]
+                    if includeWords, let rawWords = seg.words {
+                        let activeWords = rawWords.filter { $0.end > activeStart && $0.start < activeEnd }
+                        if !activeWords.isEmpty {
+                            entry["words"] = activeWords.map { w -> [String: Any] in
+                                let wTlStart = max(clipTlStart, min(clipTlEnd, clipTlStart + (w.start - activeStart)))
+                                let wTlEnd = max(wTlStart, min(clipTlEnd, clipTlStart + (w.end - activeStart)))
+                                var wd: [String: Any] = [
+                                    "word": w.word,
+                                    "source_start": round3(w.start),
+                                    "source_end": round3(w.end),
+                                    "timeline_start": round3(wTlStart),
+                                    "timeline_end": round3(wTlEnd),
+                                ]
+                                if let prob = w.probability {
+                                    wd["probability"] = round3(prob)
+                                }
+                                return wd
+                            }
+                        }
+                    }
+                    tlSegments.append(entry)
+                    textParts.append(seg.text)
+                }
+            }
+            return .success([
+                "timeline_id": block.id.uuidString,
+                "timeline_name": block.name,
+                "clip_count": allAttached.count,
+                "transcribed_clip_count": transcribed.count,
+                "text": textParts.joined(separator: " "),
+                "segments": tlSegments,
+            ])
+        }
+
+        // Mode C: canvas-wide transcript index
+        let clips = items.filter { !$0.isTimeline }
+        var transcribedCount = 0
+        let summaries: [[String: Any]] = clips.map { clip in
+            let hasTranscript = !clip.subtitles.isEmpty
+            if hasTranscript { transcribedCount += 1 }
+            let wordsCount = clip.subtitles.reduce(0) { $0 + ($1.words?.count ?? 0) }
+            var entry: [String: Any] = [
+                "id": clip.id.uuidString,
+                "name": clip.name,
+                "has_transcript": hasTranscript,
+                "segments_count": clip.subtitles.count,
+                "words_count": wordsCount,
+                "has_word_timestamps": wordsCount > 0,
+            ]
+            if let block = ownerTimeline(of: clip) {
+                entry["timeline_id"] = block.id.uuidString
+                entry["layer"] = inferLayer(of: clip, on: block)
+            }
+            if hasTranscript {
+                let activeStart = clip.sourceStart
+                let activeEnd = clip.sourceStart + clip.duration
+                let activeSegs = clip.subtitles.filter { $0.end > activeStart && $0.start < activeEnd }
+                let fullText = (activeSegs.isEmpty ? clip.subtitles : activeSegs).map(\.text).joined(separator: " ")
+                entry["preview"] = fullText.count > 120 ? String(fullText.prefix(120)) + "..." : fullText
+            }
+            return entry
+        }
+        return .success([
+            "total_clips": clips.count,
+            "transcribed_clips": transcribedCount,
+            "clips": summaries,
+        ])
+    }
+
+    private func mcpSearchTranscript(_ args: [String: Any]) -> Result<[String: Any], MCPError> {
+        guard let query = args["query"] as? String,
+              !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return .failure(.init(message: "'query' must be a non-empty string."))
+        }
+        let clipIDStr = (args["id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let timelineIDStr = (args["timeline_id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        if clipIDStr != nil && timelineIDStr != nil {
+            return .failure(.init(message: "Provide either 'id' or 'timeline_id', not both."))
+        }
+        let isRegex = args["regex"] as? Bool ?? false
+        let caseSensitive = args["case_sensitive"] as? Bool ?? false
+        let includeTrimmed = args["include_trimmed"] as? Bool ?? false
+        let maxResults = max(1, min(intArg(args, "max_results") ?? 50, 500))
+
+        var compiledRegex: NSRegularExpression? = nil
+        if isRegex {
+            let opts: NSRegularExpression.Options = caseSensitive ? [] : [.caseInsensitive]
+            do {
+                compiledRegex = try NSRegularExpression(pattern: query, options: opts)
+            } catch {
+                return .failure(.init(message: "Invalid regular expression: \(error.localizedDescription)"))
+            }
+        }
+
+        let candidates: [CanvasItem]
+        if let idStr = clipIDStr {
+            guard let uuid = UUID(uuidString: idStr),
+                  let clip = item(with: uuid), !clip.isTimeline else {
+                return .failure(.init(message: "Clip not found: \(idStr)"))
+            }
+            candidates = [clip]
+        } else if let tlStr = timelineIDStr {
+            guard let uuid = UUID(uuidString: tlStr),
+                  let block = item(with: uuid), block.isTimeline else {
+                return .failure(.init(message: "Timeline not found: \(tlStr)"))
+            }
+            candidates = attachedClips(to: block)
+        } else {
+            candidates = items.filter { !$0.isTimeline }
+        }
+
+        struct ScoredMatch {
+            let onTimeline: Bool
+            let tlStart: Double
+            let clipName: String
+            let matchStart: Double
+            let dict: [String: Any]
+        }
+
+        var scored: [ScoredMatch] = []
+        let compareOpts: String.CompareOptions = caseSensitive ? [] : [.caseInsensitive]
+
+        for clip in candidates where !clip.subtitles.isEmpty {
+            let owner = ownerTimeline(of: clip)
+            let clipTlStart: Double? = owner.map { Double((clip.frame.minX - $0.frame.maxX) / Timeline.secondWidth) }
+            let layer: Int? = owner.map { inferLayer(of: clip, on: $0) }
+            let activeStart = clip.sourceStart
+            let activeEnd = clip.sourceStart + clip.duration
+
+            for seg in clip.subtitles {
+                let inActiveRange = seg.end > activeStart && seg.start < activeEnd
+                if !includeTrimmed && !inActiveRange { continue }
+
+                var matchedSubstrings: [String] = []
+                if let rx = compiledRegex {
+                    let nsRange = NSRange(seg.text.startIndex..., in: seg.text)
+                    for m in rx.matches(in: seg.text, range: nsRange) {
+                        if let r = Range(m.range, in: seg.text) {
+                            matchedSubstrings.append(String(seg.text[r]))
+                        }
+                    }
+                } else {
+                    var searchStart = seg.text.startIndex
+                    while searchStart < seg.text.endIndex,
+                          let r = seg.text.range(of: query, options: compareOpts, range: searchStart..<seg.text.endIndex) {
+                        matchedSubstrings.append(String(seg.text[r]))
+                        searchStart = r.upperBound
+                    }
+                }
+                guard !matchedSubstrings.isEmpty else { continue }
+
+                var wordSearchOffset = 0
+                for matchedText in matchedSubstrings {
+                    var matchStart = seg.start
+                    var matchEnd = seg.end
+                    var matchedWords: [String]? = nil
+
+                    if let words = seg.words, !words.isEmpty,
+                       let span = pinpointWordSpan(
+                           in: words,
+                           startingAt: wordSearchOffset,
+                           matchedText: matchedText,
+                           caseSensitive: caseSensitive
+                       ) {
+                        matchStart = span.start
+                        matchEnd = span.end
+                        matchedWords = span.words
+                        wordSearchOffset = span.nextIndex
+                    }
+
+                    var dict: [String: Any] = [
+                        "clip_id": clip.id.uuidString,
+                        "clip_name": clip.name,
+                        "segment_text": seg.text,
+                        "segment_start": round3(seg.start),
+                        "segment_end": round3(seg.end),
+                        "match_start": round3(matchStart),
+                        "match_end": round3(matchEnd),
+                        "in_active_range": inActiveRange,
+                    ]
+                    if let mw = matchedWords {
+                        dict["matched_words"] = mw
+                    }
+                    var sortTlStart = Double.greatestFiniteMagnitude
+                    if let block = owner, let cts = clipTlStart, let l = layer {
+                        let tlMatchStart = cts + (matchStart - clip.sourceStart)
+                        let tlMatchEnd = cts + (matchEnd - clip.sourceStart)
+                        dict["timeline_id"] = block.id.uuidString
+                        dict["layer"] = l
+                        dict["timeline_match_start"] = round3(tlMatchStart)
+                        dict["timeline_match_end"] = round3(tlMatchEnd)
+                        sortTlStart = tlMatchStart
+                    }
+                    scored.append(ScoredMatch(
+                        onTimeline: owner != nil,
+                        tlStart: sortTlStart,
+                        clipName: clip.name,
+                        matchStart: matchStart,
+                        dict: dict
+                    ))
+                }
+            }
+        }
+
+        scored.sort { a, b in
+            if a.onTimeline != b.onTimeline { return a.onTimeline }
+            if a.onTimeline && a.tlStart != b.tlStart { return a.tlStart < b.tlStart }
+            if a.clipName != b.clipName { return a.clipName.localizedStandardCompare(b.clipName) == .orderedAscending }
+            return a.matchStart < b.matchStart
+        }
+
+        let truncated = scored.count > maxResults
+        let matches = scored.prefix(maxResults).map(\.dict)
+        return .success([
+            "query": query,
+            "match_count": matches.count,
+            "truncated": truncated,
+            "matches": matches,
+        ])
+    }
+
+    private func pinpointWordSpan(
+        in words: [TranscriptWord],
+        startingAt offset: Int,
+        matchedText: String,
+        caseSensitive: Bool
+    ) -> (start: Double, end: Double, words: [String], nextIndex: Int)? {
+        let needle = matchedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !needle.isEmpty else { return nil }
+        let startIdx = min(max(0, offset), words.count)
+        guard startIdx < words.count else { return nil }
+
+        let opts: String.CompareOptions = caseSensitive ? [] : [.caseInsensitive]
+
+        func matchInJoined(normalizePunctuation: Bool) -> (start: Double, end: Double, words: [String], nextIndex: Int)? {
+            func norm(_ s: String) -> String {
+                guard normalizePunctuation else { return s }
+                let stripped = s.components(separatedBy: CharacterSet.alphanumerics.inverted)
+                    .filter { !$0.isEmpty }
+                    .joined(separator: " ")
+                return stripped
+            }
+            let target = norm(needle)
+            guard !target.isEmpty else { return nil }
+
+            var joined = ""
+            var spans: [(idx: Int, range: Range<String.Index>)] = []
+            for i in startIdx..<words.count {
+                let piece = norm(words[i].word)
+                guard !piece.isEmpty else { continue }
+                if !joined.isEmpty { joined.append(" ") }
+                let lo = joined.endIndex
+                joined.append(piece)
+                let hi = joined.endIndex
+                spans.append((i, lo..<hi))
+            }
+            guard let found = joined.range(of: target, options: opts) else { return nil }
+            let overlapping = spans.filter { $0.range.overlaps(found) }
+            guard let first = overlapping.first?.idx, let last = overlapping.last?.idx else { return nil }
+            return (
+                start: words[first].start,
+                end: words[last].end,
+                words: words[first...last].map(\.word),
+                nextIndex: last + 1
+            )
+        }
+
+        return matchInJoined(normalizePunctuation: false) ?? matchInJoined(normalizePunctuation: true)
     }
 
     func mcpItem(_ item: CanvasItem) -> [String: Any] {

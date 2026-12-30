@@ -29,13 +29,13 @@ The spatial canvas remains the core foundation — it is Cutboard's biggest adva
 
 ---
 
-## Phase 2 — Precision Vision, Hearing & Media Indexing
+## Phase 2 — Precision Vision, Hearing & Media Indexing ✅
 *Goal: the AI cuts accurately on words, pauses, and shot changes rather than guessing from a uniform frame grid.*
 
-- **Zoomable vision in `render_contact_sheet`:** expose `start` and `duration` in the MCP schema (already supported in `ContactSheetRenderer`) and add `timestamps: [Double]` — overview the whole clip first, then zoom into a 2–3 second window around a cut point with frame accuracy.
-- **Word-level timestamps & transcript cache access (`get_transcript`, `search_transcript`):** persist word-level timestamps in the project and let agents read and search transcripts across all canvas clips without re-running Whisper.
-- **Native audio analysis (`analyze_audio`):** silence/pause detection (speech vs. silence intervals and dB levels) using AVFoundation / Accelerate; optionally beat/peak detection for music tracks.
-- **Scene change & defect detection (`detect_scenes`):** fast native shot-boundary detection and basic technical quality filtering (black frames, heavy blur/shake).
+- [x] **Zoomable vision in `render_contact_sheet`:** expose `start`, `duration`, `timestamps: [Double]`, and `time_space` (`source` / `clip`) in the MCP schema with frame-exact seeking (`CMTime.zero`) and hundredths-second labels (`m:ss.ss`) when zoomed (`<= 10s`) or inspecting explicit cut points.
+- [x] **Word-level timestamps & transcript cache access (`get_transcript`, `search_transcript`):** enable WhisperKit `word_timestamps`, persist word-level timings in `.cutboard` projects (backward-compatible), and let agents read per-clip / per-timeline transcripts and search across all canvas clips with exact word bounds and timeline projections without re-running Whisper.
+- [x] **Native audio analysis (`analyze_audio`):** AVFoundation + Accelerate (`vDSP`) speech/silence interval detection, dBFS loudness stats (`mean_db`, `peak_db`, `noise_floor_db`, `silence_ratio`), optional downsampled dB envelope, beat/onset & BPM detection for music tracks, and `LinkedAudio` + timeline coordinate projection.
+- [x] **Scene change & defect detection (`detect_scenes`):** single-pass native `AVAssetReader` + Accelerate shot-boundary detection (`scenes`, `cuts`) and technical quality filtering (`black_frames`, `blurry_segments`, `shaky_segments`) with per-scene sharpness/stability scores and timeline coordinate projection.
 
 ---
 

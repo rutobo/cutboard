@@ -76,10 +76,25 @@ struct WhisperLanguage: Equatable, Hashable {
     static let defaultLanguage = all[0]
 }
 
+struct TranscriptWord: Codable, Equatable {
+    let word: String
+    let start: Double
+    let end: Double
+    let probability: Double?
+}
+
 struct TranscriptSegment: Codable {
     let start: Double
     let end: Double
     let text: String
+    let words: [TranscriptWord]?
+
+    init(start: Double, end: Double, text: String, words: [TranscriptWord]? = nil) {
+        self.start = start
+        self.end = end
+        self.text = text
+        self.words = words
+    }
 }
 
 struct TranscriptOutput: Codable {
@@ -248,7 +263,8 @@ final class WhisperModelManager {
         duration: Double? = nil,
         language: String? = nil,
         modelID: String? = nil,
-        autoDownload: Bool = false
+        autoDownload: Bool = false,
+        wordTimestamps: Bool = true
     ) async throws -> TranscriptOutput {
         let targetID = modelID ?? selectedModelID
         let folder: URL
@@ -303,6 +319,7 @@ final class WhisperModelManager {
             detectLanguage: explicitLang == nil,
             skipSpecialTokens: true,
             withoutTimestamps: false,
+            wordTimestamps: wordTimestamps,
             clipTimestamps: clipTimestamps,
             noSpeechThreshold: 0.6
         )
@@ -340,10 +357,23 @@ final class WhisperModelManager {
                    hallucinationRegex.firstMatch(in: txt, range: NSRange(txt.startIndex..., in: txt)) != nil {
                     continue
                 }
+                var cleanedWords: [TranscriptWord]? = nil
+                if wordTimestamps, let rawWords = seg.words, !rawWords.isEmpty {
+                    let mapped: [TranscriptWord] = rawWords.compactMap { w in
+                        let cleaned = clean(w.word)
+                        guard !cleaned.isEmpty else { return nil }
+                        let ws = (Double(w.start) * 1000).rounded() / 1000
+                        let we = max(ws, (Double(w.end) * 1000).rounded() / 1000)
+                        let prob = (Double(w.probability) * 1000).rounded() / 1000
+                        return TranscriptWord(word: cleaned, start: ws, end: we, probability: prob)
+                    }
+                    if !mapped.isEmpty { cleanedWords = mapped }
+                }
                 segments.append(TranscriptSegment(
-                    start: (Double(seg.start) * 100).rounded() / 100,
-                    end: (Double(seg.end) * 100).rounded() / 100,
-                    text: txt
+                    start: (Double(seg.start) * 1000).rounded() / 1000,
+                    end: (Double(seg.end) * 1000).rounded() / 1000,
+                    text: txt,
+                    words: cleanedWords
                 ))
             }
         }

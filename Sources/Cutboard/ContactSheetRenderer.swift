@@ -19,6 +19,7 @@ enum ContactSheetRenderer {
         url: URL,
         start: Double = 0,
         duration: Double? = nil,
+        timestamps: [Double]? = nil,
         frameCount: Int = 6,
         tileWidth: Int = 320,
         columns: Int = 3,
@@ -38,26 +39,52 @@ enum ContactSheetRenderer {
         let oriented = CGRect(origin: .zero, size: natural).applying(transform)
         let aspect = max(abs(oriented.width) / max(abs(oriented.height), 1), 0.25)
 
-        let clampedStart = max(0, min(start, max(0, fileDuration - 0.05)))
-        let span = max(0.05, min(duration ?? (fileDuration - clampedStart), fileDuration - clampedStart))
-        let count = max(1, min(frameCount, 24))
-        let cols = max(1, min(columns, count))
-        let rows = (count + cols - 1) / cols
+        let sampleTimes: [Double]
+        let useExactSeek: Bool
+        let maxTime = max(0, fileDuration - 0.001)
+
+        if let explicitTimestamps = timestamps, !explicitTimestamps.isEmpty {
+            let clamped = explicitTimestamps
+                .filter(\.isFinite)
+                .prefix(24)
+                .map { max(0, min($0, maxTime)) }
+            guard !clamped.isEmpty else {
+                throw MCPError(message: "No valid finite timestamps provided.")
+            }
+            sampleTimes = Array(clamped)
+            useExactSeek = true
+        } else {
+            let clampedStart = max(0, min(start, max(0, fileDuration - 0.05)))
+            let span = max(0.05, min(duration ?? (fileDuration - clampedStart), fileDuration - clampedStart))
+            let count = max(1, min(frameCount, 24))
+            sampleTimes = (0..<count).map { i in
+                clampedStart + span * (Double(i) + 0.5) / Double(count)
+            }
+            useExactSeek = span <= 10.0
+        }
+
+        let cols = max(1, min(columns, sampleTimes.count))
+        let rows = (sampleTimes.count + cols - 1) / cols
         let tw = max(120, min(tileWidth, 640))
         let th = max(68, Int((Double(tw) / Double(aspect)).rounded()))
 
         let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
         generator.maximumSize = CGSize(width: tw * 2, height: th * 2)
-        generator.requestedTimeToleranceBefore = CMTime(value: 1, timescale: 4)
-        generator.requestedTimeToleranceAfter = CMTime(value: 1, timescale: 4)
+        if useExactSeek {
+            generator.requestedTimeToleranceBefore = .zero
+            generator.requestedTimeToleranceAfter = .zero
+        } else {
+            generator.requestedTimeToleranceBefore = CMTime(value: 1, timescale: 4)
+            generator.requestedTimeToleranceAfter = CMTime(value: 1, timescale: 4)
+        }
 
         var frames: [(time: Double, image: CGImage)] = []
-        for i in 0..<count {
-            let t = clampedStart + span * (Double(i) + 0.5) / Double(count)
+        for t in sampleTimes {
             let cmTime = CMTime(seconds: t, preferredTimescale: 600)
-            if let (img, _) = try? await generator.image(at: cmTime) {
-                frames.append((t, img))
+            if let (img, actualTime) = try? await generator.image(at: cmTime) {
+                let recorded = (useExactSeek && actualTime.seconds.isFinite) ? actualTime.seconds : t
+                frames.append((recorded, img))
             }
         }
         guard !frames.isEmpty else {
@@ -121,7 +148,7 @@ enum ContactSheetRenderer {
             ctx.stroke(tileRect.insetBy(dx: 0.5, dy: 0.5))
 
             // Timestamp badge in the bottom-left corner of the tile.
-            let label = formatTimestamp(entry.time)
+            let label = formatTimestamp(entry.time, precise: useExactSeek)
             let textSize = (label as NSString).size(withAttributes: attrs)
             let badgeRect = CGRect(
                 x: tileRect.minX + 6,
@@ -169,14 +196,15 @@ enum ContactSheetRenderer {
             width: sheetW,
             height: sheetH,
             frameCount: frames.count,
-            timestamps: frames.map { ($0.time * 100).rounded() / 100 }
+            timestamps: frames.map { ($0.time * 1000).rounded() / 1000 }
         )
     }
 
-    private static func formatTimestamp(_ seconds: Double) -> String {
+    private static func formatTimestamp(_ seconds: Double, precise: Bool) -> String {
         let total = max(0, seconds)
-        let m = Int(total) / 60
-        let s = total - Double(m * 60)
-        return String(format: "%d:%04.1f", m, s)
+        let rounded = precise ? (total * 100).rounded() / 100 : (total * 10).rounded() / 10
+        let m = Int(rounded) / 60
+        let s = rounded - Double(m * 60)
+        return precise ? String(format: "%d:%05.2f", m, s) : String(format: "%d:%04.1f", m, s)
     }
 }

@@ -401,7 +401,7 @@ enum MCPTools {
         ],
         [
             "name": "transcribe_clip",
-            "description": "Transcribe speech with timestamps using the built-in native WhisperKit engine. Pass either a canvas clip 'id' (transcribes its trimmed range) or a local file 'path'. Supports 99+ languages with automatic language detection.",
+            "description": "Transcribe speech with segment- and word-level timestamps using the built-in native WhisperKit engine. Pass either a canvas clip 'id' (transcribes its trimmed range) or a local file 'path'. Transcripts (including word timestamps) are cached on the clip and persisted in .cutboard project files. Supports 99+ languages with automatic language detection.",
             "inputSchema": [
                 "type": "object",
                 "properties": [
@@ -410,17 +410,99 @@ enum MCPTools {
                     "language": ["type": "string", "description": "Optional ISO language code (e.g. 'ru', 'en'). Omit or pass 'auto' for auto-detection."],
                     "model_id": ["type": "string", "description": "Optional Whisper model ID (defaults to selected model)."],
                     "auto_download": ["type": "boolean", "description": "Automatically download the model if missing (default: false)."],
+                    "word_timestamps": ["type": "boolean", "description": "Include per-word timestamps and probabilities (default: true)."],
                 ],
             ],
         ],
         [
-            "name": "render_contact_sheet",
-            "description": "Render a native JPEG contact sheet (grid of frames with burned-in timestamps) for a canvas video clip ('id') or local video file ('path') so an AI agent can inspect visual content.",
+            "name": "get_transcript",
+            "description": "Read cached transcripts (with optional word-level timestamps and timeline coordinates) without re-running Whisper. Pass a clip 'id', a 'timeline_id' for an ordered timeline transcript, or omit both to get a canvas-wide transcript index.",
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "id": ["type": "string", "description": "UUID of a clip on the canvas."],
+                    "timeline_id": ["type": "string", "description": "UUID of a Timeline block to read the assembled transcript across its attached clips."],
+                    "include_words": ["type": "boolean", "description": "Include word-level timestamps in returned segments (default: true)."],
+                    "include_trimmed": ["type": "boolean", "description": "When using clip 'id', include segments outside the clip's active trimmed range (default: false)."],
+                ],
+            ],
+        ],
+        [
+            "name": "search_transcript",
+            "description": "Search cached transcripts across the canvas, a single clip, or a timeline. Returns matching segments with word-level match spans and timeline coordinates when available.",
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "query": ["type": "string", "description": "Text or regular expression to search for (required, non-empty)."],
+                    "id": ["type": "string", "description": "Optional UUID of a single clip to search."],
+                    "timeline_id": ["type": "string", "description": "Optional UUID of a Timeline block to limit search to its attached clips."],
+                    "regex": ["type": "boolean", "description": "Treat 'query' as a regular expression (default: false)."],
+                    "case_sensitive": ["type": "boolean", "description": "Perform case-sensitive matching (default: false)."],
+                    "include_trimmed": ["type": "boolean", "description": "Include matches outside each clip's active trimmed range (default: false)."],
+                    "max_results": ["type": "integer", "description": "Maximum number of matches to return (default: 50, range: 1..500)."],
+                ],
+                "required": ["query"],
+            ],
+        ],
+        [
+            "name": "analyze_audio",
+            "description": "Analyze audio loudness, speech/silence intervals, noise floor, and optionally musical beats/peaks and loudness envelope using native AVFoundation + Accelerate (vDSP). Pass either a canvas clip 'id' (uses its linked audio track and active range, adding timeline coordinates when attached to a timeline) or a local file 'path'.",
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "id": ["type": "string", "description": "UUID of a video or audio clip on the canvas."],
+                    "path": ["type": "string", "description": "Absolute path to a local video or audio file (used if 'id' is omitted)."],
+                    "start": ["type": "number", "description": "Optional start time in source audio file seconds (defaults to clip's active audio start or 0)."],
+                    "duration": ["type": "number", "description": "Optional duration in seconds to analyze (defaults to clip's active audio duration or full file)."],
+                    "silence_threshold_db": ["type": "number", "description": "RMS threshold in dBFS below which windows are classified as silence (default: -38.0, range: -90..-3)."],
+                    "min_silence_duration": ["type": "number", "description": "Minimum silent gap duration in seconds between speech intervals before splitting (default: 0.35, range: 0.05..30)."],
+                    "min_speech_duration": ["type": "number", "description": "Minimum speech segment duration in seconds; shorter blips are absorbed into silence (default: 0.15, range: 0.02..30)."],
+                    "window_ms": ["type": "number", "description": "Analysis window length in milliseconds (default: 50, range: 10..500)."],
+                    "detect_beats": ["type": "boolean", "description": "Detect onset/beat timestamps, estimated BPM, and top loudness peaks (default: false)."],
+                    "include_envelope": ["type": "boolean", "description": "Include a downsampled (<=400 points) RMS/peak dBFS loudness envelope (default: false)."],
+                ],
+            ],
+        ],
+        [
+            "name": "detect_scenes",
+            "description": "Detect shot boundaries (hard cuts) and visual defects (black frames, blurry segments, shaky camera segments) in a single native AVFoundation + Accelerate pass. Pass either a canvas video clip 'id' (defaults to its active trimmed range, adding timeline coordinates when attached to a timeline) or a local video file 'path'.",
             "inputSchema": [
                 "type": "object",
                 "properties": [
                     "id": ["type": "string", "description": "UUID of a video clip on the canvas."],
                     "path": ["type": "string", "description": "Absolute path to a local video file (used if 'id' is omitted)."],
+                    "start": ["type": "number", "description": "Optional start time in source file seconds (defaults to clip's source_start or 0)."],
+                    "duration": ["type": "number", "description": "Optional duration in seconds to analyze (defaults to clip's duration or full file)."],
+                    "sample_fps": ["type": "number", "description": "Sampling rate in frames per second for analysis (default: 4.0, range: 1..15)."],
+                    "threshold": ["type": "number", "description": "Cut detection sensitivity threshold in 0..1 (default: 0.35, range: 0.05..0.95; lower = more sensitive)."],
+                    "min_scene_duration": ["type": "number", "description": "Minimum duration in seconds between consecutive cuts (default: 0.5, range: 0.1..30)."],
+                    "detect_defects": ["type": "boolean", "description": "Also detect black frames, blurry segments, and shaky camera segments (default: true)."],
+                    "black_luma_threshold": ["type": "number", "description": "Normalized mean luma threshold for black frame detection (default: 0.06, range: 0.01..0.25)."],
+                    "blur_threshold": ["type": "number", "description": "Laplacian variance sharpness threshold below which frames are flagged as blurry (default: 15.0, range: 1..200)."],
+                    "shake_threshold": ["type": "number", "description": "Normalized inter-frame acceleration threshold above which camera motion is flagged as shaky (default: 0.35, range: 0.05..2.0)."],
+                ],
+            ],
+        ],
+        [
+            "name": "render_contact_sheet",
+            "description": "Render a native JPEG contact sheet (grid of frames with burned-in timestamps) for a canvas video clip ('id') or local video file ('path'). Supports zooming into a time window ('start'/'duration') or extracting exact frames at explicit 'timestamps' for frame-accurate cut inspection.",
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "id": ["type": "string", "description": "UUID of a video clip on the canvas."],
+                    "path": ["type": "string", "description": "Absolute path to a local video file (used if 'id' is omitted)."],
+                    "start": ["type": "number", "description": "Start time in seconds (source-file seconds by default, or clip-relative if time_space is 'clip')."],
+                    "duration": ["type": "number", "description": "Window duration in seconds to zoom into (windows <= 10s use frame-exact seeking and hundredths-second labels)."],
+                    "timestamps": [
+                        "type": "array",
+                        "items": ["type": "number"],
+                        "description": "Explicit list of timestamps in seconds (up to 24) to extract frame-accurately instead of a uniform grid.",
+                    ],
+                    "time_space": [
+                        "type": "string",
+                        "enum": ["source", "clip"],
+                        "description": "Coordinate space for start/timestamps when using clip 'id': 'source' (file seconds, default) or 'clip' (offset from clip start).",
+                    ],
                     "frame_count": ["type": "integer", "description": "Number of frames to sample (default: 6, max: 24)."],
                     "tile_width": ["type": "integer", "description": "Width of each frame tile in pixels (default: 320)."],
                     "columns": ["type": "integer", "description": "Number of columns in the grid (default: 3)."],

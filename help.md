@@ -166,7 +166,7 @@ Exit group editing with `Esc` or by clicking outside the group.
 
 ## Projects (`.cutboard`)
 
-- Projects are saved as JSON `.cutboard` files preserving exact item UUIDs, trims, custom heights, linked/detached audio, groups, subtitles, timeline baselines, settings, and camera position.
+- Projects are saved as JSON `.cutboard` files preserving exact item UUIDs, trims, custom heights, linked/detached audio, groups, subtitles (including word-level timestamps), timeline baselines, settings, and camera position.
 - Open a `.cutboard` file from Finder, CLI (`open -a build/Cutboard.app /path/to/project.cutboard`), or headlessly via MCP (`save_project`, `open_project`).
 
 ## MCP Server & AI Editing
@@ -179,7 +179,7 @@ AI agents do not need to compute pixel coordinates (`1 second = 16 world units`)
 - **Layers `+1`, `+2`, …:** stacked flush above Layer `0` (higher layers visually override lower layers in preview and export — ideal for B-roll and overlays).
 - **Layers `-1`, `-2`, …:** stacked flush below Layer `0` (ideal for music beds, SFX, and detached dialogue; all attached audio mixes together).
 
-### Available MCP Tools (34)
+### Available MCP Tools (38)
 
 | Category | Tools |
 |---|---|
@@ -190,7 +190,7 @@ AI agents do not need to compute pixel coordinates (`1 second = 16 world units`)
 | **Audio & Groups** | `detach_audio`, `merge_audio`, `group_items`, `ungroup_items` |
 | **Transactional Undo** | `begin_transaction`, `commit_transaction`, `rollback_transaction`, `batch` (atomic rollback on error by default), `undo`, `redo` |
 | **Project Checkpoints** | `save_project`, `open_project` |
-| **Vision & Speech** | `render_contact_sheet`, `transcribe_clip`, `list_whisper_models`, `download_whisper_model` |
+| **Vision, Speech & Media Analysis** | `render_contact_sheet` (full overview, zoomed `start`/`duration` window, or frame-exact `timestamps` in `source`/`clip` space), `transcribe_clip` (with `word_timestamps` saved in project), `get_transcript` (read cached per-clip, per-timeline, or canvas-wide transcript index), `search_transcript` (text/regex search returning word-level & timeline timestamps), `analyze_audio` (native speech/silence intervals, dBFS stats, envelope, beats/BPM), `detect_scenes` (native shot boundaries + black/blur/shake defect detection), `list_whisper_models`, `download_whisper_model` |
 | **Settings & Export** | `set_project_settings`, `export_timeline` |
 
 ## Copy & Paste
