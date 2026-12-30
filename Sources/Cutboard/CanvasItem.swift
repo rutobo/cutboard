@@ -170,15 +170,37 @@ final class CanvasItem {
         trackEnvelopeBottom = max(trackEnvelopeBottom, clipFrame.maxY)
     }
 
-    // MARK: Filmstrip state
+    // MARK: Filmstrip & LOD state
+
+    enum RenderLOD: Equatable {
+        case offscreen  // outside visible world rect (+ margin)
+        case overview   // LOD 0: screenW < 24 || screenH < 14 — solid rect, 0 tiles, 0 waveform, 0 decode
+        case poster     // LOD 1: screenW < 100 || screenH < 28 — single poster image on layer/videoBackground, 0 tiles, flat audio strip
+        case detailed   // LOD 2: working zoom — viewport-only filmstrip tiles + waveform
+    }
+
+    private(set) var currentLOD: RenderLOD = .offscreen
+    private var lastSyncedScale: CGFloat = -1
+    private var visibleTileSlice: Range<Int> = 0..<0
+    private var tileScreenStepWorld: CGFloat = 0
+    private var lastTileLayoutDirty = true
+
+    private struct WaveformRenderKey: Equatable {
+        let url: URL
+        let width: CGFloat
+        let height: CGFloat
+        let zero: Double
+        let rangeStart: Double
+        let rangeEnd: Double
+    }
+    private var waveformRenderKey: WaveformRenderKey?
+    private var waveformRequestedURL: URL?
 
     private var poster: CGImage?
     private var tiles: [CALayer] = []
     private var tileKeys: [Int64] = []          // tile frame timestamp in file, ms
     private var thumbs: [Int64: CGImage] = [:]
     private var thumbOrder: [Int64] = []        // load order for cache eviction
-    private var pending: [Int64] = []
-    private var worker: Task<Void, Never>?
     private var visibleKeys: Set<Int64> = []
 
     /// Maximum thumbnails kept in memory per clip.
@@ -201,10 +223,10 @@ final class CanvasItem {
     }
 
     /// - Parameter origin: top-left corner; left edge is the clip start on the time axis.
-    init(id: UUID = UUID(), url: URL, origin: CGPoint) {
+    init(id: UUID = UUID(), url: URL, origin: CGPoint, asset: AVURLAsset? = nil) {
         self.id = id
         self.url = url
-        self.asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+        self.asset = asset ?? AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
         // Placeholder 10-second width until duration is loaded.
         self.frame = CGRect(origin: origin,
                             size: CGSize(width: Timeline.width(forSeconds: 10), height: Timeline.defaultClipHeight))
@@ -213,10 +235,10 @@ final class CanvasItem {
     }
 
     /// Audio file (mp3, wav, m4a…) — starts as an audio clip. Duration is loaded in `load()`.
-    init(id: UUID = UUID(), audioFileAt url: URL, origin: CGPoint) {
+    init(id: UUID = UUID(), audioFileAt url: URL, origin: CGPoint, asset: AVURLAsset? = nil) {
         self.id = id
         self.url = url
-        self.asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+        self.asset = asset ?? AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
         self.frame = CGRect(origin: origin,
                             size: CGSize(width: Timeline.width(forSeconds: 10), height: Timeline.secondWidth * 3))
         kind = .audio
@@ -379,18 +401,19 @@ final class CanvasItem {
     }
 
     private func styleAsAudio() {
-        layer.backgroundColor = NSColor(calibratedRed: 0.09, green: 0.22, blue: 0.16, alpha: 1).cgColor
+        layer.backgroundColor = Self.audioColor
     }
 
     private func setupLayer() {
-        layer.backgroundColor = NSColor(white: 0.17, alpha: 1).cgColor
+        layer.backgroundColor = Self.videoColor
         layer.contentsGravity = .resizeAspectFill
         layer.masksToBounds = true
         layer.minificationFilter = .trilinear
         layer.magnificationFilter = .linear
         layer.actions = ["contents": NSNull(), "position": NSNull(), "bounds": NSNull(),
                          "backgroundColor": NSNull(), "sublayers": NSNull(), "cornerRadius": NSNull(),
-                         "borderWidth": NSNull()]
+                         "maskedCorners": NSNull(), "borderWidth": NSNull(), "hidden": NSNull(),
+                         "zPosition": NSNull()]
     }
 
     /// Split the clip at `t` (seconds within the clip). This clip becomes the left
@@ -451,6 +474,7 @@ final class CanvasItem {
                 let (image, _) = try await generator.image(at: time)
                 poster = image
                 layer.contents = image
+                MediaCache.shared.savePoster(image, for: url, timeMs: nil)
             }
             state = .ready
             if (try? await asset.loadTracks(withMediaType: .audio).first) != nil {
@@ -491,6 +515,50 @@ final class CanvasItem {
         }
     }
 
+    /// Synchronously apply pre-probed media metadata (used by parallel project loading).
+    /// Avoids spawning per-clip `AVAsset` async calls or eager waveform/filmstrip work.
+    @MainActor
+    func applyPreloadedMetadata(duration: Double, aspect: CGFloat, hasVideo: Bool, hasAudio: Bool) {
+        let safeDuration = duration.isFinite ? max(duration, 0) : 0
+        if kind == .audio {
+            guard hasAudio else {
+                state = .failed
+                layer.backgroundColor = NSColor(calibratedRed: 0.35, green: 0.12, blue: 0.12, alpha: 1).cgColor
+                return
+            }
+            self.duration = safeDuration
+            self.fileDuration = safeDuration
+            self.hasNativeAudio = true
+            self.audio = LinkedAudio(asset: asset, url: url, zero: 0, rangeStart: 0, rangeEnd: safeDuration)
+            self.state = .ready
+            self.frame.size.width = Timeline.width(forSeconds: max(safeDuration, 0.1))
+            relayout()
+            return
+        }
+
+        guard hasVideo else {
+            state = .failed
+            layer.backgroundColor = NSColor(calibratedRed: 0.35, green: 0.12, blue: 0.12, alpha: 1).cgColor
+            return
+        }
+        self.duration = safeDuration
+        self.fileDuration = safeDuration
+        self.aspect = (aspect.isFinite && aspect > 0) ? aspect : (16.0 / 9.0)
+        self.state = .ready
+        if hasAudio {
+            self.hasNativeAudio = true
+            self.audio = LinkedAudio(asset: asset, url: url, zero: 0, rangeStart: 0, rangeEnd: safeDuration)
+            if frame.height == Timeline.defaultClipHeight {
+                frame.size.height = Timeline.defaultClipHeight * 1.5
+            }
+        } else {
+            self.hasNativeAudio = false
+            self.audio = nil
+        }
+        self.frame.size.width = Timeline.width(forSeconds: max(safeDuration, 0.1))
+        relayout()
+    }
+
     // MARK: - Filmstrip
 
     /// Height of the audio strip at the bottom of the clip: one-third of the clip for video
@@ -503,17 +571,44 @@ final class CanvasItem {
     /// Height of the video filmstrip region.
     private var videoHeight: CGFloat { max(frame.height - audioStripHeight, 1) }
 
-    private var tileWidth: CGFloat {
-        max(videoHeight * aspect, frame.width / CGFloat(Self.maxTiles), 1)
-    }
-
-    /// Rebuild the filmstrip and audio strip (after resize, trim, split, or undo).
+    /// Invalidate cached tile/waveform geometry after resize, trim, split, restore, or audio change.
+    /// Does NOT eagerly create tile layers or request waveforms for off-screen/unviewed clips;
+    /// `syncViewport` populates visible items on the next overlay/filmstrip pass.
     func relayout() {
-        layoutFilmstrip()
+        visibleTileSlice = 0..<0
+        tileScreenStepWorld = 0
+        lastTileLayoutDirty = true
+        waveformRenderKey = nil
+
+        guard currentLOD != .offscreen else { return }
         layoutAudio()
     }
 
-    /// Audio strip: dark full-width background with waveform wherever audio is present.
+    private func ensureAudioLayers() {
+        guard audioBackground.superlayer == nil else { return }
+        let quiet: [String: CAAction] = [
+            "position": NSNull(), "bounds": NSNull(), "hidden": NSNull(),
+            "path": NSNull(), "contents": NSNull(), "backgroundColor": NSNull()
+        ]
+        audioBackground.actions = quiet
+        videoBackground.actions = quiet
+        waveLayer.actions = quiet
+        videoBackground.zPosition = -1 // behind filmstrip tiles
+        audioBackground.zPosition = 1  // above tiles
+        waveLayer.zPosition = 2
+        videoBackground.backgroundColor = Self.videoColor
+        videoBackground.contentsGravity = .resizeAspectFill
+        videoBackground.masksToBounds = true
+        videoBackground.minificationFilter = .trilinear
+        videoBackground.magnificationFilter = .linear
+        audioBackground.backgroundColor = NSColor(calibratedRed: 0.07, green: 0.16, blue: 0.12, alpha: 1).cgColor
+        waveLayer.fillColor = NSColor(calibratedRed: 0.42, green: 0.86, blue: 0.58, alpha: 0.9).cgColor
+        layer.addSublayer(videoBackground)
+        layer.addSublayer(audioBackground)
+        layer.addSublayer(waveLayer)
+    }
+
+    /// Update audio strip layout for already-visible clips without eagerly scheduling background waveform decodes.
     func layoutAudio() {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -522,44 +617,97 @@ final class CanvasItem {
             audioBackground.isHidden = true
             waveLayer.isHidden = true
             videoBackground.isHidden = true
+            waveformRenderKey = nil
             if state == .ready, kind == .video { layer.backgroundColor = Self.videoColor }
             return
         }
-        if audioBackground.superlayer == nil {
-            let quiet: [String: CAAction] = ["position": NSNull(), "bounds": NSNull(), "hidden": NSNull(), "path": NSNull()]
-            audioBackground.actions = quiet
-            videoBackground.actions = quiet
-            waveLayer.actions = quiet
-            videoBackground.zPosition = -1 // behind filmstrip tiles
-            audioBackground.zPosition = 1  // above tiles
-            waveLayer.zPosition = 2
-            videoBackground.backgroundColor = Self.videoColor
-            audioBackground.backgroundColor = NSColor(calibratedRed: 0.07, green: 0.16, blue: 0.12, alpha: 1).cgColor
-            waveLayer.fillColor = NSColor(calibratedRed: 0.42, green: 0.86, blue: 0.58, alpha: 0.9).cgColor
-            layer.addSublayer(videoBackground)
-            layer.addSublayer(audioBackground)
-            layer.addSublayer(waveLayer)
-        }
-        // For video with audio, the clip container itself is transparent: video and audio are two
-        // sections separated by a gap, sharing the clip's 4 rounded corners (detached clips have their own 4).
+        guard currentLOD != .offscreen else { return }
+        ensureAudioLayers()
         if kind == .video { layer.backgroundColor = NSColor.clear.cgColor }
-        waveLayer.isHidden = false
         positionAudioStrip()
 
-        let strip = audioStripHeight
-        if let peaks = WaveformCache.shared.peaks(for: link.url) {
-            let inset = isAudio ? 2 : strip * Self.gapShare + 1 // keep waveform clear of the gap
-            let area = CGRect(x: Timeline.width(forSeconds: range.lowerBound), y: frame.height - strip + inset,
-                              width: Timeline.width(forSeconds: range.upperBound - range.lowerBound),
-                              height: max(strip - inset - 2, 1))
-            waveLayer.path = WaveformCache.path(peaks: peaks, zero: link.zero, local: range, in: area)
-        } else {
-            waveLayer.path = nil
-            WaveformCache.shared.request(link.url) { [weak self] in self?.layoutAudio() }
+        if currentLOD == .detailed && !waveLayer.isHidden {
+            let key = WaveformRenderKey(
+                url: link.url,
+                width: frame.width,
+                height: frame.height,
+                zero: link.zero,
+                rangeStart: range.lowerBound,
+                rangeEnd: range.upperBound
+            )
+            if let peaks = WaveformCache.shared.peaks(for: link.url) {
+                applyWaveformPath(peaks: peaks, link: link, range: range, key: key)
+            } else {
+                waveLayer.path = nil
+                waveformRenderKey = nil
+            }
         }
     }
 
+    private func applyWaveformPath(peaks: [Float], link: LinkedAudio, range: ClosedRange<Double>, key: WaveformRenderKey) {
+        let strip = audioStripHeight
+        let inset = isAudio ? 2 : strip * Self.gapShare + 1 // keep waveform clear of the gap
+        let area = CGRect(x: Timeline.width(forSeconds: range.lowerBound), y: frame.height - strip + inset,
+                          width: Timeline.width(forSeconds: range.upperBound - range.lowerBound),
+                          height: max(strip - inset - 2, 1))
+        waveLayer.path = WaveformCache.path(peaks: peaks, zero: link.zero, local: range, in: area)
+        waveformRenderKey = key
+    }
+
+    private func syncWaveform(link: LinkedAudio, range: ClosedRange<Double>) {
+        let key = WaveformRenderKey(
+            url: link.url,
+            width: frame.width,
+            height: frame.height,
+            zero: link.zero,
+            rangeStart: range.lowerBound,
+            rangeEnd: range.upperBound
+        )
+        if waveformRenderKey == key, waveLayer.path != nil { return }
+        if let peaks = WaveformCache.shared.peaks(for: link.url) {
+            applyWaveformPath(peaks: peaks, link: link, range: range, key: key)
+        } else {
+            waveLayer.path = nil
+            waveformRenderKey = nil
+            if waveformRequestedURL != link.url {
+                waveformRequestedURL = link.url
+                let requestedURL = link.url
+                WaveformCache.shared.request(requestedURL) { [weak self] in
+                    self?.waveformDidLoad(for: requestedURL)
+                }
+            }
+        }
+    }
+
+    private func waveformDidLoad(for url: URL) {
+        if waveformRequestedURL == url {
+            waveformRequestedURL = nil
+        }
+        guard state == .ready,
+              currentLOD == .detailed,
+              !waveLayer.isHidden,
+              let link = audio,
+              link.url == url,
+              let range = audibleRange,
+              let peaks = WaveformCache.shared.peaks(for: link.url) else {
+            return
+        }
+        let key = WaveformRenderKey(
+            url: link.url,
+            width: frame.width,
+            height: frame.height,
+            zero: link.zero,
+            rangeStart: range.lowerBound,
+            rangeEnd: range.upperBound
+        )
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        applyWaveformPath(peaks: peaks, link: link, range: range, key: key)
+        CATransaction.commit()
+    }
+
     private static let videoColor = NSColor(white: 0.17, alpha: 1).cgColor
+    private static let audioColor = NSColor(calibratedRed: 0.09, green: 0.22, blue: 0.16, alpha: 1).cgColor
     /// Gap between video and audio, capped at this fraction of the audio strip height.
     private static let gapShare: CGFloat = 0.12
     /// Gap in world units; updated by the canvas to stay ~2 points on screen.
@@ -609,37 +757,304 @@ final class CanvasItem {
         waveLayer.frame = CGRect(x: 0, y: 0, width: frame.width, height: frame.height)
     }
 
-    private func layoutFilmstrip() {
-        guard state == .ready, duration > 0, kind == .video else { return }
-        let tw = tileWidth
-        let count = max(1, Int((frame.width / tw).rounded(.up)))
+    private func clearFilmstripTiles() {
+        if !tiles.isEmpty {
+            for tile in tiles {
+                tile.contents = nil
+                tile.removeFromSuperlayer()
+            }
+            tiles.removeAll()
+        }
+        tileKeys.removeAll()
+        visibleKeys.removeAll()
+        visibleTileSlice = 0..<0
+        tileScreenStepWorld = 0
+        lastTileLayoutDirty = true
+    }
+
+    private func firstCachedThumb() -> CGImage? {
+        if let firstKey = thumbOrder.first, let img = thumbs[firstKey] {
+            return img
+        }
+        return thumbs.values.first
+    }
+
+    /// Viewport-aware Level of Detail (LOD) and viewport-only filmstrip tiling.
+    ///
+    /// Returns decode requests for the global `FilmstripScheduler` when `collectRequests` is true.
+    func syncViewport(
+        visibleWorld: CGRect,
+        scale: CGFloat,
+        cornerRadius: CGFloat,
+        maskedCorners: CACornerMask,
+        collectRequests: Bool = true
+    ) -> [FilmstripScheduler.Request] {
+        let isVisible = visualFrame.intersects(visibleWorld)
+
+        if isTimeline {
+            if isVisible {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                if abs(layer.cornerRadius - cornerRadius) > 0.001 {
+                    layer.cornerRadius = cornerRadius
+                }
+                if layer.maskedCorners != maskedCorners {
+                    layer.maskedCorners = maskedCorners
+                }
+                setScreenScale(scale)
+                CATransaction.commit()
+                currentLOD = .detailed
+                lastSyncedScale = scale
+            } else {
+                currentLOD = .offscreen
+            }
+            return []
+        }
+
+        guard state == .ready else {
+            if isVisible {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                if abs(layer.cornerRadius - cornerRadius) > 0.001 {
+                    layer.cornerRadius = cornerRadius
+                }
+                if layer.maskedCorners != maskedCorners {
+                    layer.maskedCorners = maskedCorners
+                }
+                setScreenScale(scale)
+                CATransaction.commit()
+                currentLOD = .overview
+                lastSyncedScale = scale
+            } else {
+                currentLOD = .offscreen
+            }
+            return []
+        }
+
+        if !isVisible {
+            guard currentLOD != .offscreen else { return [] }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            clearFilmstripTiles()
+            waveLayer.isHidden = true
+            audioBackground.isHidden = true
+            videoBackground.isHidden = true
+            videoBackground.contents = nil
+            layer.contents = nil
+            CATransaction.commit()
+            currentLOD = .offscreen
+            return []
+        }
+
+        let safeScale = max(scale, 0.0001)
+        let screenW = frame.width * safeScale
+        let screenH = frame.height * safeScale
+
+        let targetLOD: RenderLOD
+        if screenW < 24 || screenH < 14 {
+            targetLOD = .overview
+        } else if screenW < 100 || screenH < 28 {
+            targetLOD = .poster
+        } else {
+            targetLOD = .detailed
+        }
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        while tiles.count < count {
-            let tile = CALayer()
-            tile.contentsGravity = .resizeAspectFill
-            tile.masksToBounds = true
-            tile.minificationFilter = .trilinear
-            tile.actions = ["contents": NSNull(), "position": NSNull(), "bounds": NSNull(), "borderWidth": NSNull()]
-            // Thin divider between frames (constant screen thickness, see setScreenScale).
-            tile.borderWidth = hairline
-            tile.borderColor = NSColor(white: 0, alpha: 0.35).cgColor
-            layer.addSublayer(tile)
-            tiles.append(tile)
-        }
-        while tiles.count > count { tiles.removeLast().removeFromSuperlayer() }
+        defer { CATransaction.commit() }
 
-        tileKeys = (0..<count).map { i in
-            let local = min(Double(CGFloat(i) * tw / Timeline.secondWidth), max(duration - 0.001, 0))
-            return Int64(((sourceStart + local) * 1000).rounded())
+        if abs(layer.cornerRadius - cornerRadius) > 0.001 {
+            layer.cornerRadius = cornerRadius
         }
-        for (i, tile) in tiles.enumerated() {
-            tile.frame = CGRect(x: CGFloat(i) * tw, y: 0, width: tw, height: videoHeight)
-            tile.contents = image(forKey: tileKeys[i])
+        if layer.maskedCorners != maskedCorners {
+            layer.maskedCorners = maskedCorners
         }
-        layer.contents = nil
-        CATransaction.commit()
+        setAudioGap(2 / safeScale)
+        setScreenScale(safeScale)
+
+        switch targetLOD {
+        case .offscreen:
+            return []
+
+        case .overview:
+            clearFilmstripTiles()
+            waveLayer.isHidden = true
+            videoBackground.contents = nil
+            layer.contents = nil
+            if kind == .audio {
+                audioBackground.isHidden = true
+                videoBackground.isHidden = true
+                layer.backgroundColor = Self.audioColor
+            } else if audibleRange != nil, audioStripHeight * safeScale >= 4 {
+                ensureAudioLayers()
+                layer.backgroundColor = NSColor.clear.cgColor
+                positionAudioStrip()
+            } else {
+                audioBackground.isHidden = true
+                videoBackground.isHidden = true
+                layer.backgroundColor = Self.videoColor
+            }
+            currentLOD = .overview
+            lastSyncedScale = safeScale
+            return []
+
+        case .poster:
+            clearFilmstripTiles()
+            waveLayer.isHidden = true
+            if kind == .audio {
+                audioBackground.isHidden = true
+                videoBackground.isHidden = true
+                layer.contents = nil
+                layer.backgroundColor = Self.audioColor
+                currentLOD = .poster
+                lastSyncedScale = safeScale
+                return []
+            }
+
+            let posterImage = poster ?? firstCachedThumb()
+            if audibleRange != nil {
+                ensureAudioLayers()
+                layer.backgroundColor = NSColor.clear.cgColor
+                positionAudioStrip()
+                layer.contents = nil
+                videoBackground.contents = posterImage
+            } else {
+                audioBackground.isHidden = true
+                videoBackground.isHidden = true
+                videoBackground.contents = nil
+                layer.backgroundColor = Self.videoColor
+                layer.contents = posterImage
+            }
+
+            currentLOD = .poster
+            lastSyncedScale = safeScale
+
+            if collectRequests, poster == nil, duration > 0 {
+                let offsetSec = min(1.0, duration * 0.1)
+                let keyMs = Int64(((sourceStart + offsetSec) * 1000).rounded())
+                return [
+                    FilmstripScheduler.Request(
+                        item: self,
+                        keyMs: keyMs,
+                        isPoster: true,
+                        distanceFromCenter: abs(frame.midX - visibleWorld.midX)
+                    )
+                ]
+            }
+            return []
+
+        case .detailed:
+            if let link = audio, let range = audibleRange {
+                ensureAudioLayers()
+                layer.backgroundColor = (kind == .video) ? NSColor.clear.cgColor : Self.audioColor
+                positionAudioStrip()
+                if screenW >= 48, audioStripHeight * safeScale >= 10 {
+                    waveLayer.isHidden = false
+                    syncWaveform(link: link, range: range)
+                } else {
+                    waveLayer.isHidden = true
+                }
+            } else {
+                audioBackground.isHidden = true
+                waveLayer.isHidden = true
+                videoBackground.isHidden = true
+                videoBackground.contents = nil
+                if kind == .video { layer.backgroundColor = Self.videoColor }
+            }
+
+            guard kind == .video, duration > 0 else {
+                currentLOD = .detailed
+                lastSyncedScale = safeScale
+                return []
+            }
+
+            let minScreenTileW: CGFloat = 28
+            let minWorldTileW = minScreenTileW / safeScale
+            let tw = max(videoHeight * aspect, minWorldTileW, frame.width / CGFloat(Self.maxTiles), 1)
+            let totalCount = max(1, Int((frame.width / tw).rounded(.up)))
+            let startIdx = max(0, Int(floor((visibleWorld.minX - frame.minX) / tw)))
+            let endIdx = min(totalCount, Int(ceil((visibleWorld.maxX - frame.minX) / tw)))
+
+            guard startIdx < endIdx else {
+                clearFilmstripTiles()
+                currentLOD = .detailed
+                lastSyncedScale = safeScale
+                return []
+            }
+
+            let newSlice = startIdx..<endIdx
+            let count = newSlice.count
+            let needsTileRebuild = currentLOD != .detailed
+                || visibleTileSlice != newSlice
+                || abs(tw - tileScreenStepWorld) > 0.001
+                || lastTileLayoutDirty
+                || tiles.count != count
+
+            if needsTileRebuild {
+                while tiles.count < count {
+                    let tile = CALayer()
+                    tile.contentsGravity = .resizeAspectFill
+                    tile.masksToBounds = true
+                    tile.minificationFilter = .trilinear
+                    tile.actions = ["contents": NSNull(), "position": NSNull(), "bounds": NSNull(), "borderWidth": NSNull()]
+                    tile.borderWidth = hairline
+                    tile.borderColor = NSColor(white: 0, alpha: 0.35).cgColor
+                    layer.addSublayer(tile)
+                    tiles.append(tile)
+                }
+                while tiles.count > count {
+                    let removed = tiles.removeLast()
+                    removed.contents = nil
+                    removed.removeFromSuperlayer()
+                }
+
+                tileKeys.removeAll(keepingCapacity: true)
+                let vHeight = videoHeight
+                for k in 0..<count {
+                    let idx = startIdx + k
+                    let x = CGFloat(idx) * tw
+                    let w = min(tw, max(frame.width - x, 1))
+                    let local = min(Double(x / Timeline.secondWidth), max(duration - 0.001, 0))
+                    let key = Int64(((sourceStart + local) * 1000).rounded())
+                    tileKeys.append(key)
+
+                    let tile = tiles[k]
+                    tile.frame = CGRect(x: x, y: 0, width: w, height: vHeight)
+                    tile.borderWidth = hairline
+                    tile.contents = image(forKey: key)
+                }
+                videoBackground.contents = nil
+                layer.contents = nil
+                visibleTileSlice = newSlice
+                tileScreenStepWorld = tw
+                lastTileLayoutDirty = false
+                visibleKeys = Set(tileKeys)
+            }
+
+            currentLOD = .detailed
+            lastSyncedScale = safeScale
+
+            guard collectRequests else { return [] }
+
+            var requests: [FilmstripScheduler.Request] = []
+            let needsQuickPoster = poster == nil && tileKeys.allSatisfy { thumbs[$0] == nil }
+            var markedPoster = false
+            for (k, key) in tileKeys.enumerated() where thumbs[key] == nil {
+                let idx = startIdx + k
+                let x = CGFloat(idx) * tw
+                let w = min(tw, max(frame.width - x, 1))
+                let tileCenterWorldX = frame.minX + x + w * 0.5
+                let isQuickPoster = needsQuickPoster && !markedPoster
+                if isQuickPoster { markedPoster = true }
+                requests.append(FilmstripScheduler.Request(
+                    item: self,
+                    keyMs: key,
+                    isPoster: isQuickPoster,
+                    distanceFromCenter: abs(tileCenterWorldX - visibleWorld.midX)
+                ))
+            }
+            return requests
+        }
     }
 
     /// Exact thumbnail, or the nearest earlier cached frame / poster while loading.
@@ -649,37 +1064,80 @@ final class CanvasItem {
         return earlier.flatMap { thumbs[$0] } ?? poster
     }
 
-    /// Load thumbnails for tiles intersecting `visible` (world coordinates),
-    /// prioritizing tiles closest to the viewport center. Off-screen tiles are not decoded.
-    func requestFilmstrip(visible: CGRect) {
-        guard state == .ready, kind == .video, !tiles.isEmpty else { return }
-        let tw = tileWidth
-        let center = visible.midX
-        var wanted: [(Int64, CGFloat)] = []
-        for (i, key) in tileKeys.enumerated() {
-            let r = CGRect(x: frame.minX + CGFloat(i) * tw, y: frame.minY, width: tw, height: frame.height)
-            guard r.intersects(visible) else { continue }
-            wanted.append((key, abs(r.midX - center)))
+    /// Decode a single frame on behalf of `FilmstripScheduler`.
+    func decodeFrame(keyMs: Int64, isPoster: Bool) async {
+        guard state == .ready, kind == .video else { return }
+        if isPoster, poster != nil, thumbs[keyMs] != nil { return }
+        if !isPoster, thumbs[keyMs] != nil { return }
+
+        let posterCacheTimeMs: Int64? = (sourceStart < 0.05) ? nil : keyMs
+        let mediaURL = url
+
+        if isPoster {
+            let cachedImage = await Task.detached(priority: .userInitiated) {
+                MediaCache.shared.loadPoster(for: mediaURL, timeMs: posterCacheTimeMs)
+            }.value
+            guard !Task.isCancelled else { return }
+            if let cachedImage {
+                let newlySetPoster = poster == nil
+                if newlySetPoster {
+                    poster = cachedImage
+                    if currentLOD == .poster {
+                        CATransaction.begin()
+                        CATransaction.setDisableActions(true)
+                        if audibleRange != nil {
+                            videoBackground.contents = cachedImage
+                        } else {
+                            layer.contents = cachedImage
+                        }
+                        CATransaction.commit()
+                    }
+                }
+                store(cachedImage, for: keyMs, refreshAllTiles: newlySetPoster)
+                return
+            }
         }
-        visibleKeys = Set(wanted.map(\.0))
-        pending = wanted.sorted { $0.1 < $1.1 }.map(\.0).filter { thumbs[$0] == nil }
-        if worker == nil, !pending.isEmpty {
-            worker = Task { [weak self] in await self?.drainFilmstrip() }
+
+        let generator = ensureStripGenerator()
+        guard !Task.isCancelled else { return }
+        let time = CMTime(value: keyMs, timescale: 1000)
+        guard let (image, _) = try? await generator.image(at: time) else { return }
+        guard !Task.isCancelled else { return }
+
+        if isPoster {
+            MediaCache.shared.savePoster(image, for: mediaURL, timeMs: posterCacheTimeMs)
         }
+
+        let newlySetPoster = isPoster && poster == nil
+        if newlySetPoster {
+            poster = image
+            if currentLOD == .poster {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                if audibleRange != nil {
+                    videoBackground.contents = image
+                } else {
+                    layer.contents = image
+                }
+                CATransaction.commit()
+            }
+        }
+        store(image, for: keyMs, refreshAllTiles: newlySetPoster)
     }
 
     /// Cancel in-flight filmstrip decoding without discarding assets (used for undoable deletes).
     func cancelFilmstrip() {
-        pending.removeAll()
-        worker?.cancel()
-        worker = nil
+        FilmstripScheduler.shared.cancelAll(for: self)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        clearFilmstripTiles()
+        CATransaction.commit()
+        currentLOD = .offscreen
     }
 
     /// Tear down all UI layers and return AVFoundation handles so the caller can cancel and release them off the main thread.
     func prepareForTeardown() -> [AnyObject] {
-        pending.removeAll()
-        worker?.cancel()
-        worker = nil
+        FilmstripScheduler.shared.cancelAll(for: self)
 
         var avHandles: [AnyObject] = []
         if let gen = _stripGenerator {
@@ -697,35 +1155,19 @@ final class CanvasItem {
         thumbs.removeAll()
         thumbOrder.removeAll()
         poster = nil
-        visibleKeys.removeAll()
         transcriptionProgress = nil
-        for tile in tiles {
-            tile.contents = nil
-            tile.removeFromSuperlayer()
-        }
-        tiles.removeAll()
-        tileKeys.removeAll()
+        clearFilmstripTiles()
+        currentLOD = .offscreen
+        lastSyncedScale = -1
+        waveformRenderKey = nil
+        waveformRequestedURL = nil
+        videoBackground.contents = nil
         layer.contents = nil
         layer.removeFromSuperlayer()
         return avHandles
     }
 
-    private func drainFilmstrip() async {
-        defer { worker = nil }
-        let generator = ensureStripGenerator()
-        while !pending.isEmpty {
-            guard !Task.isCancelled else { break }
-            let key = pending.removeFirst()
-            guard thumbs[key] == nil else { continue }
-            let time = CMTime(value: key, timescale: 1000)
-            if let (image, _) = try? await generator.image(at: time) {
-                guard !Task.isCancelled else { break }
-                store(image, for: key)
-            }
-        }
-    }
-
-    private func store(_ thumb: CGImage, for key: Int64) {
+    private func store(_ thumb: CGImage, for key: Int64, refreshAllTiles: Bool = false) {
         thumbs[key] = thumb
         thumbOrder.append(key)
         // Evict the oldest off-screen thumbnails.
@@ -736,10 +1178,11 @@ final class CanvasItem {
             thumbs.removeValue(forKey: old)
             thumbOrder.remove(at: i)
         }
+        guard currentLOD == .detailed, !tiles.isEmpty else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        for (i, tile) in tiles.enumerated() where tileKeys[i] >= key {
-            tile.contents = image(forKey: tileKeys[i])
+        for (idx, tile) in tiles.enumerated() where refreshAllTiles || tileKeys[idx] >= key {
+            tile.contents = image(forKey: tileKeys[idx])
         }
         CATransaction.commit()
     }

@@ -64,6 +64,23 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
-codesign --force --sign - "$APP/Contents/Frameworks/libtinyasr.dylib" >/dev/null 2>&1 || true
-codesign --force --sign - "$APP" >/dev/null 2>&1 || true
+SIGN_IDENTITY="${CUTBOARD_SIGN_IDENTITY:-}"
+if [ -z "$SIGN_IDENTITY" ]; then
+    SIGN_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null \
+        | awk -F'"' '/Apple Development:|Developer ID Application:/ { print $2; exit }')"
+fi
+
+if [ -n "$SIGN_IDENTITY" ]; then
+    if codesign --force --sign "$SIGN_IDENTITY" "$APP/Contents/Frameworks/libtinyasr.dylib" >/dev/null 2>&1 \
+        && codesign --force --sign "$SIGN_IDENTITY" "$APP" >/dev/null 2>&1; then
+        echo "Signed with: $SIGN_IDENTITY"
+    else
+        echo "Warning: signing with '$SIGN_IDENTITY' failed; falling back to ad-hoc signature." >&2
+        codesign --force --sign - "$APP/Contents/Frameworks/libtinyasr.dylib" >/dev/null 2>&1 || true
+        codesign --force --sign - "$APP" >/dev/null 2>&1 || true
+    fi
+else
+    codesign --force --sign - "$APP/Contents/Frameworks/libtinyasr.dylib" >/dev/null 2>&1 || true
+    codesign --force --sign - "$APP" >/dev/null 2>&1 || true
+fi
 echo "Done: $APP"

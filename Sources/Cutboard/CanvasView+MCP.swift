@@ -772,7 +772,11 @@ extension CanvasView {
             registry[right.id] = right
             recordUndo(undoState, name: "Split")
             for i in groups.indices where groups[i].members.contains(clip.id) { groups[i].members.insert(right.id) }
-            noAnimation { worldLayer.insertSublayer(right.layer, above: clip.layer) }
+            noAnimation {
+                if clip.layer.superlayer === worldLayer {
+                    worldLayer.insertSublayer(right.layer, above: clip.layer)
+                }
+            }
             selection = [right.id]
             playhead = (right.id, 0)
             noAnimation { updateOverlay() }
@@ -2541,7 +2545,29 @@ extension CanvasView {
         return matchInJoined(normalizePunctuation: false) ?? matchInJoined(normalizePunctuation: true)
     }
 
+    private struct MCPTimelineLookup {
+        let attachedByTimeline: [UUID: [CanvasItem]]
+        let ownerByItem: [UUID: CanvasItem]
+    }
+
+    private func buildMCPTimelineLookup() -> MCPTimelineLookup {
+        var attachedByTimeline: [UUID: [CanvasItem]] = [:]
+        var ownerByItem: [UUID: CanvasItem] = [:]
+        for block in items where block.isTimeline {
+            let attached = attachedClips(to: block)
+            attachedByTimeline[block.id] = attached
+            for clip in attached where ownerByItem[clip.id] == nil {
+                ownerByItem[clip.id] = block
+            }
+        }
+        return MCPTimelineLookup(attachedByTimeline: attachedByTimeline, ownerByItem: ownerByItem)
+    }
+
     func mcpItem(_ item: CanvasItem) -> [String: Any] {
+        mcpItem(item, lookup: nil)
+    }
+
+    private func mcpItem(_ item: CanvasItem, lookup: MCPTimelineLookup?) -> [String: Any] {
         let kind: String
         if item.isTimeline { kind = "timeline" }
         else if item.isAudio { kind = "audio" }
@@ -2586,7 +2612,8 @@ extension CanvasView {
                 dict["audio_fade_out_seconds"] = round3(fadeOut)
             }
             dict["subtitles_count"] = item.subtitles.count
-            if let block = ownerTimeline(of: item) {
+            let owner = lookup != nil ? lookup!.ownerByItem[item.id] : ownerTimeline(of: item)
+            if let block = owner {
                 dict["timeline_id"] = block.id.uuidString
                 dict["layer"] = inferLayer(of: item, on: block)
                 dict["timeline_start_seconds"] = Double((item.frame.minX - block.frame.maxX) / Timeline.secondWidth)
@@ -2598,12 +2625,13 @@ extension CanvasView {
                 .filter { $0.time >= item.sourceStart - 0.005 && $0.time <= item.sourceStart + item.duration + 0.005 }
                 .sorted { $0.time < $1.time }
             if !activeMarkers.isEmpty {
-                dict["markers"] = activeMarkers.map { mcpMarker($0, on: item) }
+                dict["markers"] = activeMarkers.map { mcpMarker($0, on: item, owner: .some(owner)) }
                 dict["marker_count"] = activeMarkers.count
             }
         } else {
             let x0 = item.frame.maxX
-            let attached = attachedClips(to: item).filter { $0.frame.maxX > x0 + 0.01 }
+            let rawAttached = lookup?.attachedByTimeline[item.id] ?? attachedClips(to: item)
+            let attached = rawAttached.filter { $0.frame.maxX > x0 + 0.01 }
             let total = attached.map { Double(($0.frame.maxX - x0) / Timeline.secondWidth) }.max() ?? 0
             dict["attached_clip_ids"] = attached.map { $0.id.uuidString }
             dict["total_duration_seconds"] = total
@@ -2613,6 +2641,7 @@ extension CanvasView {
 
     private func mcpState() -> [String: Any] {
         let settings = ProjectSettings.shared
+        let lookup = buildMCPTimelineLookup()
         var dict: [String: Any] = [
             "project_path": currentProjectURL?.path ?? NSNull(),
             "is_document_edited": window?.isDocumentEdited ?? false,
@@ -2629,7 +2658,7 @@ extension CanvasView {
                 "offset_x": Double(offset.x),
                 "offset_y": Double(offset.y),
             ],
-            "items": items.map { mcpItem($0) },
+            "items": items.map { mcpItem($0, lookup: lookup) },
             "groups": groups.map { mcpGroup($0) },
             "selection": selection.map(\.uuidString).sorted(),
             "can_undo": window?.undoManager?.canUndo ?? false,
@@ -2658,7 +2687,7 @@ extension CanvasView {
         return dict
     }
 
-    private func mcpMarker(_ m: ClipMarker, on clip: CanvasItem) -> [String: Any] {
+    private func mcpMarker(_ m: ClipMarker, on clip: CanvasItem, owner: CanvasItem?? = nil) -> [String: Any] {
         let clipTime = m.time - clip.sourceStart
         var dict: [String: Any] = [
             "id": m.id.uuidString,
@@ -2670,7 +2699,8 @@ extension CanvasView {
         if let note = m.note, !note.isEmpty {
             dict["note"] = note
         }
-        if let block = ownerTimeline(of: clip) {
+        let block: CanvasItem? = owner ?? ownerTimeline(of: clip)
+        if let block {
             let tlStart = Double((clip.frame.minX - block.frame.maxX) / Timeline.secondWidth)
             dict["timeline_time"] = round3(tlStart + clipTime)
         }
@@ -2814,6 +2844,7 @@ extension CanvasView {
         }
         let includeTrimmed = boolArg(args, "include_trimmed") ?? false
 
+        let lookup = buildMCPTimelineLookup()
         let candidates: [CanvasItem]
         if let clipIDStr {
             guard let uuid = UUID(uuidString: clipIDStr),
@@ -2826,7 +2857,7 @@ extension CanvasView {
                   let block = item(with: uuid), block.isTimeline else {
                 return .failure(.init(message: "Timeline not found: \(timelineIDStr)"))
             }
-            candidates = attachedClips(to: block)
+            candidates = lookup.attachedByTimeline[block.id] ?? attachedClips(to: block)
         } else {
             candidates = items.filter { !$0.isTimeline }
         }
@@ -2841,7 +2872,7 @@ extension CanvasView {
 
         var collected: [MarkerEntry] = []
         for clip in candidates {
-            let owner = ownerTimeline(of: clip)
+            let owner = lookup.ownerByItem[clip.id]
             let layer = owner.map { inferLayer(of: clip, on: $0) }
             let tlStart = owner.map { Double((clip.frame.minX - $0.frame.maxX) / Timeline.secondWidth) }
 

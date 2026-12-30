@@ -71,6 +71,21 @@ final class CanvasView: NSView {
     private var projectEpoch: UInt64 = 0
     private var activeUITranscriptionTasks: [UUID: Task<Void, Never>] = [:]
 
+    // MARK: Viewport & topology cache
+
+    private static let allCorners: CACornerMask = [
+        .layerMinXMinYCorner, .layerMaxXMinYCorner,
+        .layerMinXMaxYCorner, .layerMaxXMaxYCorner
+    ]
+    private var topologyDirty = true
+    private var attachedCacheDirty = true
+    private var cachedAttachedByTimeline: [UUID: [CanvasItem]] = [:]
+    private var cachedCornerMasks: [UUID: CACornerMask] = [:]
+    private var cachedHasClipBelow: Set<UUID> = []
+    private var lastVisibleIDs: Set<UUID> = []
+    private var attachedWorldLayerIDs: Set<UUID> = []
+    private var filmstripDebounceTask: Task<Void, Never>?
+
     private final class UncheckedAVBox: @unchecked Sendable {
         let handles: [AnyObject]
         init(_ handles: [AnyObject]) { self.handles = handles }
@@ -425,7 +440,7 @@ final class CanvasView: NSView {
 
         for l in [worldLayer, overlayLayer, zoomBadge, hintLayer, dropHighlight] {
             l.actions = ["position": NSNull(), "bounds": NSNull(), "sublayerTransform": NSNull(),
-                         "hidden": NSNull(), "contents": NSNull()]
+                         "sublayers": NSNull(), "hidden": NSNull(), "contents": NSNull()]
         }
     }
 
@@ -529,14 +544,111 @@ final class CanvasView: NSView {
         min(max(rulerHeight, rulerHeight / scale), timelineRulerMaxSeconds * Timeline.secondWidth * scale)
     }
 
+    // MARK: - Topology cache
+
+    private func invalidateTopologyCache() {
+        topologyDirty = true
+        attachedCacheDirty = true
+    }
+
+    private func ensureAttachedCache() {
+        guard attachedCacheDirty else { return }
+        attachedCacheDirty = false
+        var attached: [UUID: [CanvasItem]] = [:]
+        for block in items where block.isTimeline {
+            attached[block.id] = attachedClips(to: block)
+        }
+        cachedAttachedByTimeline = attached
+    }
+
+    private func ensureTopologyCache() {
+        guard topologyDirty else { return }
+        ensureAttachedCache()
+        topologyDirty = false
+
+        // O(N) vertical-stack lookup via rounded-Y bucketing.
+        var byMinY: [Int: [CanvasItem]] = [:]
+        byMinY.reserveCapacity(items.count)
+        for item in items {
+            let bucket = Int(item.frame.minY.rounded())
+            byMinY[bucket, default: []].append(item)
+        }
+
+        var hasBelow = Set<UUID>()
+        for item in items {
+            let f = item.frame
+            let targetBucket = Int(f.maxY.rounded())
+            var found = false
+            for bucket in (targetBucket - 1)...(targetBucket + 1) {
+                guard let candidates = byMinY[bucket] else { continue }
+                for other in candidates {
+                    if other !== item
+                        && abs(other.frame.minY - f.maxY) < 0.5
+                        && f.minX < other.frame.maxX - 0.01
+                        && other.frame.minX < f.maxX - 0.01 {
+                        found = true
+                        break
+                    }
+                }
+                if found { break }
+            }
+            if found {
+                hasBelow.insert(item.id)
+            }
+        }
+        cachedHasClipBelow = hasBelow
+
+        // O(N * T) corner masks (compare clips only against timeline blocks).
+        let timelineBlocks = items.filter(\.isTimeline)
+        let tol: CGFloat = 0.5
+        var masks: [UUID: CACornerMask] = [:]
+        if !timelineBlocks.isEmpty {
+            var blocksMeetingClip = Set<UUID>()
+            for item in items where !item.isTimeline && item.state == .ready && item.duration > 0 {
+                var meetsTimelineOnLeft = false
+                for b in timelineBlocks {
+                    let bRect = b.visualFrame
+                    if abs(item.frame.minX - b.frame.maxX) <= tol
+                        && item.frame.minY < bRect.maxY - tol
+                        && item.frame.maxY > bRect.minY + tol {
+                        meetsTimelineOnLeft = true
+                        blocksMeetingClip.insert(b.id)
+                    }
+                }
+                if meetsTimelineOnLeft {
+                    masks[item.id] = [.layerMaxXMinYCorner, .layerMaxXMaxYCorner]
+                }
+            }
+            for b in timelineBlocks where blocksMeetingClip.contains(b.id) {
+                masks[b.id] = [.layerMinXMinYCorner, .layerMinXMaxYCorner]
+            }
+        }
+        cachedCornerMasks = masks
+    }
+
+    private func updateTimelineVisualExtensions() {
+        ensureAttachedCache()
+        let rulerBand = (timelineRulerHeight + 2) / max(scale, 0.0001)
+        for block in items where block.isTimeline {
+            let x0 = block.frame.maxX
+            let clips = (cachedAttachedByTimeline[block.id] ?? []).filter { $0.frame.maxX > x0 + 0.01 }
+            if let clipsTop = clips.map(\.frame.minY).min() {
+                block.visualTopExtension = max(0, block.frame.minY - (clipsTop - rulerBand))
+            } else {
+                block.visualTopExtension = 0
+            }
+        }
+    }
+
     /// Timeline track ruler sits above the topmost clip of the track, and the block top extends
     /// flush with its top (see `syncTimelineBlocks`).
     private func timelineRulers() -> [TimelineRuler] {
+        ensureAttachedCache()
         let h = timelineRulerHeight
         var result: [TimelineRuler] = []
         for block in items where block.isTimeline {
             let x0 = block.frame.maxX
-            let clips = attachedClips(to: block).filter { $0.frame.maxX > x0 + 0.01 }
+            let clips = (cachedAttachedByTimeline[block.id] ?? []).filter { $0.frame.maxX > x0 + 0.01 }
             guard let endX = clips.map(\.frame.maxX).max(), let clipsTop = clips.map(\.frame.minY).min() else { continue }
             let bottom = clipsTop * scale + offset.y - 2
             let left = x0 * scale + offset.x, right = endX * scale + offset.x
@@ -550,9 +662,10 @@ final class CanvasView: NSView {
     /// to the bottom of the lowest, and visually extends upward by the ruler height (in screen points)
     /// so its top is always flush with the ruler. An empty block returns to its default height.
     func syncTimelineBlocks() {
-        let rulerBand = (timelineRulerHeight + 2) / scale
+        ensureAttachedCache()
+        let rulerBand = (timelineRulerHeight + 2) / max(scale, 0.0001)
         for block in items where block.isTimeline {
-            let clips = attachedClips(to: block).filter { $0.frame.maxX > block.frame.maxX + 0.01 }
+            let clips = (cachedAttachedByTimeline[block.id] ?? []).filter { $0.frame.maxX > block.frame.maxX + 0.01 }
             guard let clipsTop = clips.map(\.frame.minY).min(),
                   let clipsBottom = clips.map(\.frame.maxY).max() else {
                 block.applyTimelineEmpty()
@@ -605,20 +718,23 @@ final class CanvasView: NSView {
             }
 
             let active = rulerActiveIDs()
-            for chain in clipChains() where chain.contains(where: { active.contains($0.id) }) {
-                // Timeline tracks have their own permanent ruler; an open group has a shared one.
-                if chain.contains(where: { attachedIDs.contains($0.id) }) { continue }
-                if let g = editingGroup, chain.contains(where: { g.members.contains($0.id) }) { continue }
-                let union = chain.dropFirst().reduce(chain[0].frame) { $0.union($1.frame) }
-                let r = toScreen(union)
-                // Ruler sits above the clip, or above the group header if the clip is in a group.
-                let topY = chain.map { clip -> CGFloat in
-                    if let g = groupOf(clip.id), let h = groupHeaderRect(g) { return h.minY }
-                    return toScreen(clip.frame).minY
-                }.min() ?? r.minY
-                specs.append(Spec(
-                    ruler: CGRect(x: r.minX, y: topY - rulerGap - rulerHeight, width: r.width, height: rulerHeight),
-                    originX: r.minX, duration: chain.reduce(0) { $0 + $1.duration }, k: 1))
+            let nonTimelineActive = active.subtracting(attachedIDs)
+            if !nonTimelineActive.isEmpty {
+                for chain in clipChains(containing: nonTimelineActive) {
+                    // Timeline tracks have their own permanent ruler; an open group has a shared one.
+                    if chain.contains(where: { attachedIDs.contains($0.id) }) { continue }
+                    if let g = editingGroup, chain.contains(where: { g.members.contains($0.id) }) { continue }
+                    let union = chain.dropFirst().reduce(chain[0].frame) { $0.union($1.frame) }
+                    let r = toScreen(union)
+                    // Ruler sits above the clip, or above the group header if the clip is in a group.
+                    let topY = chain.map { clip -> CGFloat in
+                        if let g = groupOf(clip.id), let h = groupHeaderRect(g) { return h.minY }
+                        return toScreen(clip.frame).minY
+                    }.min() ?? r.minY
+                    specs.append(Spec(
+                        ruler: CGRect(x: r.minX, y: topY - rulerGap - rulerHeight, width: r.width, height: rulerHeight),
+                        originX: r.minX, duration: chain.reduce(0) { $0 + $1.duration }, k: 1))
+                }
             }
         }
 
@@ -699,25 +815,93 @@ final class CanvasView: NSView {
 
     // MARK: - Camera
 
-    func applyCamera() {
+    func applyCamera(scaleChanged: Bool = true, interactiveMotion: Bool = false) {
         noAnimation {
             var t = CATransform3DMakeTranslation(offset.x, offset.y, 0)
             t = CATransform3DScale(t, scale, scale, 1)
             worldLayer.sublayerTransform = t
-            updateOverlay()
+            refreshOverlay(cameraOnly: true, scaleChanged: scaleChanged)
         }
         needsDisplay = true
-        updateFilmstrips()
-        updateHover()
+        scheduleFilmstripUpdate(debounced: interactiveMotion)
+        if !interactiveMotion {
+            updateHover()
+        }
     }
 
-    /// Load filmstrip frames for clips on screen (with edge padding).
+    private func visibleWorldRect(marginFactor: CGFloat = 0.25) -> CGRect {
+        let marginX = bounds.width * marginFactor
+        let marginY = bounds.height * marginFactor
+        let a = toWorld(CGPoint(x: bounds.minX - marginX, y: bounds.minY - marginY))
+        let b = toWorld(CGPoint(x: bounds.maxX + marginX, y: bounds.maxY + marginY))
+        return CGRect(x: a.x, y: a.y, width: b.x - a.x, height: b.y - a.y)
+    }
+
+    private func scheduleFilmstripUpdate(debounced: Bool) {
+        filmstripDebounceTask?.cancel()
+        filmstripDebounceTask = nil
+        if debounced {
+            filmstripDebounceTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(85))
+                guard !Task.isCancelled, let self else { return }
+                self.filmstripDebounceTask = nil
+                self.updateFilmstrips()
+                self.updateHover()
+            }
+        } else {
+            updateFilmstrips()
+        }
+    }
+
+    /// Sync viewport LOD / filmstrip tiles for visible clips (with edge padding)
+    /// and schedule missing frames via the global bounded `FilmstripScheduler`.
     func updateFilmstrips() {
-        let margin = bounds.width * 0.25
-        let a = toWorld(CGPoint(x: bounds.minX - margin, y: bounds.minY - margin))
-        let b = toWorld(CGPoint(x: bounds.maxX + margin, y: bounds.maxY + margin))
-        let visible = CGRect(x: a.x, y: a.y, width: b.x - a.x, height: b.y - a.y)
-        for item in items { item.requestFilmstrip(visible: visible) }
+        filmstripDebounceTask?.cancel()
+        filmstripDebounceTask = nil
+
+        ensureTopologyCache()
+        let visibleWorld = visibleWorldRect(marginFactor: 0.25)
+        let safeScale = max(scale, 0.0001)
+
+        var requests: [FilmstripScheduler.Request] = []
+        var visibleIDs = Set<UUID>()
+        visibleIDs.reserveCapacity(min(items.count, 128))
+
+        noAnimation {
+            for item in items {
+                let vis = item.visualFrame.intersects(visibleWorld)
+                if !vis {
+                    if lastVisibleIDs.contains(item.id) || item.currentLOD != .offscreen {
+                        let mask = cornerMask(for: item)
+                        _ = item.syncViewport(
+                            visibleWorld: visibleWorld,
+                            scale: safeScale,
+                            cornerRadius: 0,
+                            maskedCorners: mask,
+                            collectRequests: false
+                        )
+                    }
+                    continue
+                }
+                visibleIDs.insert(item.id)
+                let r = toScreen(item.visualFrame)
+                let cornerRadius = min(objectCornerRadius, r.width / 2, r.height / 2) / safeScale
+                let mask = cornerMask(for: item)
+                let itemRequests = item.syncViewport(
+                    visibleWorld: visibleWorld,
+                    scale: safeScale,
+                    cornerRadius: cornerRadius,
+                    maskedCorners: mask,
+                    collectRequests: true
+                )
+                if !itemRequests.isEmpty {
+                    requests.append(contentsOf: itemRequests)
+                }
+            }
+        }
+
+        lastVisibleIDs = visibleIDs
+        FilmstripScheduler.shared.replaceQueue(with: requests)
     }
 
     private func toScreen(_ r: CGRect) -> CGRect {
@@ -732,13 +916,13 @@ final class CanvasView: NSView {
     var viewCenter: CGPoint { CGPoint(x: bounds.midX, y: bounds.midY) }
 
     /// Zoom while keeping the world point under `anchor` (cursor or screen center) fixed.
-    private func zoom(to newScale: CGFloat, around anchor: CGPoint) {
+    private func zoom(to newScale: CGFloat, around anchor: CGPoint, interactiveMotion: Bool = false) {
         stopCameraAnimation()
         let clamped = min(max(newScale, minScale), maxScale)
         let w = toWorld(anchor)
         scale = clamped
         offset = CGPoint(x: anchor.x - w.x * scale, y: anchor.y - w.y * scale)
-        applyCamera()
+        applyCamera(scaleChanged: true, interactiveMotion: interactiveMotion)
     }
 
     private func zoomStep(_ factor: CGFloat) {
@@ -767,57 +951,154 @@ final class CanvasView: NSView {
     // MARK: - Overlay
 
     func updateOverlay() {
-        syncTimelineBlocks()
+        invalidateTopologyCache()
+        refreshOverlay(cameraOnly: false, scaleChanged: true)
+    }
+
+    private func refreshOverlay(cameraOnly: Bool, scaleChanged: Bool) {
+        let visibleWorld = visibleWorldRect(marginFactor: 0.25)
+        let layerVisibleWorld = visibleWorldRect(marginFactor: 0.35)
+
+        if !cameraOnly || topologyDirty {
+            syncTimelineBlocks()
+            ensureTopologyCache()
+        } else if scaleChanged {
+            updateTimelineVisualExtensions()
+        }
+
         needsDisplay = true // clip rulers are drawn together with the grid
         let s = window?.backingScaleFactor ?? 2
-        for item in items {
-            let label = labels[item.id] ?? makeLabel(for: item, scale: s)
-            let r = toScreen(item.visualFrame)
-            // Clip layer lives in world space and scales with zoom — divide radius by scale
-            // so it always looks the same on screen.
-            item.layer.cornerRadius = min(objectCornerRadius, r.width / 2, r.height / 2) / scale
-            item.layer.maskedCorners = cornerMask(for: item)
-            item.setAudioGap(2 / scale) // gap between video and audio is 2 screen points
-            item.setScreenScale(scale)  // frame dividers keep constant thickness
-            if item.isTimeline {
-                // Timeline block: label centered on the black rectangle (never hidden by settings).
-                label.string = item.name
-                label.fontSize = 13
-                label.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
-                label.foregroundColor = NSColor.white.cgColor
-                label.backgroundColor = nil
-                label.alignmentMode = .center
-                label.isHidden = r.width < 48 || item === renamingBlock
-                label.frame = CGRect(x: r.minX, y: r.midY - 9, width: r.width, height: 18)
-                continue
+        let safeScale = max(scale, 0.0001)
+        let hideClipNames = ProjectSettings.shared.hideClipNames
+        let labelFont = NSFont.systemFont(ofSize: 11, weight: .medium)
+        let labelAttrs: [NSAttributedString.Key: Any] = [.font: labelFont]
+
+        var visibleIDs = Set<UUID>()
+        visibleIDs.reserveCapacity(min(items.count, 128))
+        var nextAttachedIDs = Set<UUID>()
+        nextAttachedIDs.reserveCapacity(min(items.count, 160))
+
+        noAnimation {
+            for (index, item) in items.enumerated() {
+                let z = CGFloat(index)
+                if item.visualFrame.intersects(layerVisibleWorld) {
+                    if item.layer.superlayer !== worldLayer {
+                        worldLayer.addSublayer(item.layer)
+                        item.layer.zPosition = z
+                    } else if !cameraOnly, item.layer.zPosition != z {
+                        item.layer.zPosition = z
+                    }
+                    nextAttachedIDs.insert(item.id)
+                } else if item.layer.superlayer === worldLayer {
+                    item.layer.removeFromSuperlayer()
+                }
+
+                let vis = item.visualFrame.intersects(visibleWorld)
+                if !vis {
+                    if lastVisibleIDs.contains(item.id) || item.currentLOD != .offscreen {
+                        let mask = cornerMask(for: item)
+                        _ = item.syncViewport(
+                            visibleWorld: visibleWorld,
+                            scale: safeScale,
+                            cornerRadius: 0,
+                            maskedCorners: mask,
+                            collectRequests: false
+                        )
+                    }
+                    if let existingLabel = labels[item.id], !existingLabel.isHidden {
+                        existingLabel.isHidden = true
+                    }
+                    continue
+                }
+
+                visibleIDs.insert(item.id)
+                let r = toScreen(item.visualFrame)
+                // Clip layer lives in world space and scales with zoom — divide radius by scale
+                // so it always looks the same on screen.
+                let cornerRadius = min(objectCornerRadius, r.width / 2, r.height / 2) / safeScale
+                let mask = cornerMask(for: item)
+                _ = item.syncViewport(
+                    visibleWorld: visibleWorld,
+                    scale: safeScale,
+                    cornerRadius: cornerRadius,
+                    maskedCorners: mask,
+                    collectRequests: false
+                )
+
+                if item.isTimeline {
+                    // Timeline block: label centered on the black rectangle (never hidden by settings).
+                    if r.width < 48 || item === renamingBlock {
+                        if let existingLabel = labels[item.id], !existingLabel.isHidden {
+                            existingLabel.isHidden = true
+                        }
+                        continue
+                    }
+                    let label = labels[item.id] ?? makeLabel(for: item, scale: s)
+                    if (label.string as? String) != item.name {
+                        label.string = item.name
+                    }
+                    label.fontSize = 13
+                    label.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
+                    label.foregroundColor = NSColor.white.cgColor
+                    label.backgroundColor = nil
+                    label.alignmentMode = .center
+                    label.isHidden = false
+                    label.frame = CGRect(x: r.minX, y: r.midY - 9, width: r.width, height: 18)
+                    continue
+                }
+
+                if r.width < 48 || hideClipNames {
+                    if let existingLabel = labels[item.id], !existingLabel.isHidden {
+                        existingLabel.isHidden = true
+                    }
+                    continue
+                }
+
+                let label = labels[item.id] ?? makeLabel(for: item, scale: s)
+                let suffix = item.state == .failed ? " · failed to open"
+                    : item.duration > 0 ? " · \(formatTime(item.duration))" : ""
+                let text = item.name + suffix
+                if (label.string as? String) != text {
+                    label.string = text
+                }
+                label.foregroundColor = (selection.contains(item.id) ? accent : NSColor(white: 0.62, alpha: 1)).cgColor
+                label.isHidden = false
+                if hasClipBelow(item) {
+                    // Another clip is stacked directly below (layers) — place name on a dark pill over the clip.
+                    let w = (text as NSString).size(withAttributes: labelAttrs).width + 12
+                    label.backgroundColor = NSColor(white: 0, alpha: 0.6).cgColor
+                    label.cornerRadius = 3
+                    label.alignmentMode = .center
+                    label.frame = CGRect(x: r.minX + 4, y: r.minY + 4, width: min(w, max(r.width - 8, 48)), height: 15)
+                } else {
+                    label.backgroundColor = nil
+                    label.alignmentMode = .natural
+                    label.frame = CGRect(x: r.minX, y: r.maxY + 4, width: max(r.width, 48), height: 15)
+                }
             }
-            let suffix = item.state == .failed ? " · failed to open"
-                : item.duration > 0 ? " · \(formatTime(item.duration))" : ""
-            let text = item.name + suffix
-            label.string = text
-            label.foregroundColor = (selection.contains(item.id) ? accent : NSColor(white: 0.62, alpha: 1)).cgColor
-            label.isHidden = r.width < 48 || ProjectSettings.shared.hideClipNames
-            if hasClipBelow(item) {
-                // Another clip is stacked directly below (layers) — place name on a dark pill over the clip.
-                let w = (text as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 11, weight: .medium)]).width + 12
-                label.backgroundColor = NSColor(white: 0, alpha: 0.6).cgColor
-                label.cornerRadius = 3
-                label.alignmentMode = .center
-                label.frame = CGRect(x: r.minX + 4, y: r.minY + 4, width: min(w, max(r.width - 8, 48)), height: 15)
-            } else {
-                label.backgroundColor = nil
-                label.alignmentMode = .natural
-                label.frame = CGRect(x: r.minX, y: r.maxY + 4, width: max(r.width, 48), height: 15)
+
+            let staleAttachedIDs = attachedWorldLayerIDs.subtracting(nextAttachedIDs)
+            if !staleAttachedIDs.isEmpty {
+                for staleID in staleAttachedIDs {
+                    if let staleItem = registry[staleID], staleItem.layer.superlayer === worldLayer {
+                        staleItem.layer.removeFromSuperlayer()
+                    }
+                }
             }
         }
 
+        attachedWorldLayerIDs = nextAttachedIDs
+        lastVisibleIDs = visibleIDs
+
         let pct = "\(Int((scale * 100).rounded()))%"
-        zoomBadge.string = pct
+        if (zoomBadge.string as? String) != pct {
+            zoomBadge.string = pct
+        }
         let bw = CGFloat(pct.count) * 7 + 16
         zoomBadge.frame = CGRect(x: bounds.width - bw - 12, y: bounds.height - 22 - 12, width: bw, height: 22)
 
         updateGroupHeaders(scale: s)
-        updateMarkersAndNotes(scale: s)
+        updateMarkersAndNotes(scale: s, visibleIDs: visibleIDs)
 
         hintLayer.isHidden = items.contains { !$0.isTimeline }
         hintLayer.frame = CGRect(x: 0, y: bounds.midY + 90, width: bounds.width, height: 22) // below Timeline block
@@ -825,7 +1106,9 @@ final class CanvasView: NSView {
 
         updateOutlines()
         updateAIOverlay()
-        syncTranscriptPanelIfVisible()
+        if !cameraOnly {
+            syncTranscriptPanelIfVisible()
+        }
     }
 
     private func makeLabel(for item: CanvasItem, scale s: CGFloat) -> CATextLayer {
@@ -841,7 +1124,21 @@ final class CanvasView: NSView {
         return label
     }
 
-    private func updateMarkersAndNotes(scale s: CGFloat) {
+    private func updateMarkersAndNotes(scale s: CGFloat, visibleIDs: Set<UUID>) {
+        var anyVisibleAnnotated = false
+        for item in items where visibleIDs.contains(item.id) && !item.isTimeline && item.state == .ready {
+            if !item.markers.isEmpty || !(item.note?.isEmpty ?? true) {
+                anyVisibleAnnotated = true
+                break
+            }
+        }
+        guard anyVisibleAnnotated else {
+            if !(markerOverlayLayer.sublayers?.isEmpty ?? true) {
+                noAnimation { markerOverlayLayer.sublayers = nil }
+            }
+            return
+        }
+
         noAnimation {
             markerOverlayLayer.sublayers = nil
             let pillFont = NSFont.systemFont(ofSize: 9.5, weight: .semibold)
@@ -849,7 +1146,7 @@ final class CanvasView: NSView {
             let pillAttrs: [NSAttributedString.Key: Any] = [.font: pillFont]
             let noteAttrs: [NSAttributedString.Key: Any] = [.font: noteFont]
 
-            for item in items where !item.isTimeline && item.state == .ready {
+            for item in items where visibleIDs.contains(item.id) && !item.isTimeline && item.state == .ready {
                 let hasNote = !(item.note?.isEmpty ?? true)
                 if item.markers.isEmpty && !hasNote { continue }
 
@@ -931,27 +1228,8 @@ final class CanvasView: NSView {
     /// Returns which corners should remain rounded for `item`.
     /// When a Timeline block's right edge meets a clip's left edge, both meeting edges become square.
     private func cornerMask(for item: CanvasItem) -> CACornerMask {
-        let all: CACornerMask = [.layerMinXMinYCorner, .layerMaxXMinYCorner,
-                                 .layerMinXMaxYCorner, .layerMaxXMaxYCorner]
-        let tol: CGFloat = 0.5
-        if item.isTimeline {
-            let blockRect = item.visualFrame
-            let meetsClipOnRight = items.contains { c in
-                !c.isTimeline && c.state == .ready && c.duration > 0
-                    && abs(c.frame.minX - item.frame.maxX) <= tol
-                    && c.frame.minY < blockRect.maxY - tol
-                    && c.frame.maxY > blockRect.minY + tol
-            }
-            return meetsClipOnRight ? [.layerMinXMinYCorner, .layerMinXMaxYCorner] : all
-        }
-        guard item.state == .ready && item.duration > 0 else { return all }
-        let meetsTimelineOnLeft = items.contains { b in
-            b.isTimeline
-                && abs(item.frame.minX - b.frame.maxX) <= tol
-                && item.frame.minY < b.visualFrame.maxY - tol
-                && item.frame.maxY > b.visualFrame.minY + tol
-        }
-        return meetsTimelineOnLeft ? [.layerMaxXMinYCorner, .layerMaxXMaxYCorner] : all
+        ensureTopologyCache()
+        return cachedCornerMasks[item.id] ?? Self.allCorners
     }
 
     /// Rounded rect path respecting per-corner mask in flipped (top-left origin) coordinates.
@@ -990,30 +1268,42 @@ final class CanvasView: NSView {
 
     private func updateOutlines() {
         needsDisplay = true // clip ruler depends on which clip is hovered
+        let visibleBounds = bounds.insetBy(dx: -40, dy: -40)
         noAnimation {
             let sel = CGMutablePath()
-            let inSelectedGroups = groups.filter { $0.id != editingGroupID && $0.members.isSubset(of: selection) }
-                .reduce(into: Set<UUID>()) { $0.formUnion($1.members) }
-            for item in items where selection.contains(item.id) && !inSelectedGroups.contains(item.id) {
-                let r = toScreen(item.visualFrame).insetBy(dx: -0.75, dy: -0.75)
-                let cr = min(objectCornerRadius + 0.75, r.width / 2, r.height / 2)
-                sel.addPath(roundedRectPath(r, radius: cr, mask: cornerMask(for: item)))
+            if !selection.isEmpty {
+                let inSelectedGroups: Set<UUID> = groups.isEmpty ? [] : groups
+                    .filter { $0.id != editingGroupID && $0.members.isSubset(of: selection) }
+                    .reduce(into: Set<UUID>()) { $0.formUnion($1.members) }
+                for item in items where selection.contains(item.id) && !inSelectedGroups.contains(item.id) {
+                    let r = toScreen(item.visualFrame).insetBy(dx: -0.75, dy: -0.75)
+                    guard r.intersects(visibleBounds) else { continue }
+                    let cr = min(objectCornerRadius + 0.75, r.width / 2, r.height / 2)
+                    sel.addPath(roundedRectPath(r, radius: cr, mask: cornerMask(for: item)))
+                }
             }
             selectionOutline.path = sel
 
             let aiPath = CGMutablePath()
-            for item in items where aiHighlightedIDs.contains(item.id) {
-                let r = toScreen(item.visualFrame).insetBy(dx: -1.5, dy: -1.5)
-                let cr = min(objectCornerRadius + 1.5, r.width / 2, r.height / 2)
-                aiPath.addPath(roundedRectPath(r, radius: cr, mask: cornerMask(for: item)))
+            if !aiHighlightedIDs.isEmpty {
+                for item in items where aiHighlightedIDs.contains(item.id) {
+                    let r = toScreen(item.visualFrame).insetBy(dx: -1.5, dy: -1.5)
+                    guard r.intersects(visibleBounds) else { continue }
+                    let cr = min(objectCornerRadius + 1.5, r.width / 2, r.height / 2)
+                    aiPath.addPath(roundedRectPath(r, radius: cr, mask: cornerMask(for: item)))
+                }
             }
             aiHighlightOutline.path = aiPath
 
             if let id = hoveredID, !selection.contains(id), let item = item(with: id) {
                 let r = toScreen(item.visualFrame).insetBy(dx: -0.75, dy: -0.75)
-                let cr = min(objectCornerRadius + 0.75, r.width / 2, r.height / 2)
-                hoverOutline.path = roundedRectPath(r, radius: cr, mask: cornerMask(for: item))
-                hoverOutline.isHidden = false
+                if r.intersects(visibleBounds) {
+                    let cr = min(objectCornerRadius + 0.75, r.width / 2, r.height / 2)
+                    hoverOutline.path = roundedRectPath(r, radius: cr, mask: cornerMask(for: item))
+                    hoverOutline.isHidden = false
+                } else {
+                    hoverOutline.isHidden = true
+                }
             } else {
                 hoverOutline.isHidden = true
             }
@@ -1023,19 +1313,62 @@ final class CanvasView: NSView {
 
     // MARK: - Chains (clips back to back)
 
-    /// Chains of clips placed end-to-end on the same track (end of one = start of next,
-    /// same top edge). A standalone clip is a chain of one.
-    private func clipChains() -> [[CanvasItem]] {
+    /// Chains of clips placed end-to-end on the same track containing at least one clip in `targetIDs`.
+    /// Uses rounded-Y bucketing so chain lookup stays O(N) instead of O(N²).
+    private func clipChains(containing targetIDs: Set<UUID>) -> [[CanvasItem]] {
+        guard !targetIDs.isEmpty else { return [] }
         let ready = items.filter { $0.state == .ready && $0.duration > 0 }
-        func next(_ a: CanvasItem) -> CanvasItem? {
-            ready.first { $0 !== a && abs($0.frame.minX - a.frame.maxX) < 0.08 && abs($0.frame.minY - a.frame.minY) < 0.5 }
+        guard !ready.isEmpty else { return [] }
+
+        var byMinY: [Int: [CanvasItem]] = [:]
+        byMinY.reserveCapacity(ready.count)
+        for c in ready {
+            let bucket = Int(c.frame.minY.rounded())
+            byMinY[bucket, default: []].append(c)
         }
-        var hasPrev = Set<UUID>()
-        for a in ready { if let b = next(a) { hasPrev.insert(b.id) } }
+
+        func next(_ a: CanvasItem) -> CanvasItem? {
+            let base = Int(a.frame.minY.rounded())
+            for bucket in (base - 1)...(base + 1) {
+                guard let candidates = byMinY[bucket] else { continue }
+                if let match = candidates.first(where: {
+                    $0 !== a && abs($0.frame.minX - a.frame.maxX) < 0.08 && abs($0.frame.minY - a.frame.minY) < 0.5
+                }) {
+                    return match
+                }
+            }
+            return nil
+        }
+
+        func prev(_ a: CanvasItem) -> CanvasItem? {
+            let base = Int(a.frame.minY.rounded())
+            for bucket in (base - 1)...(base + 1) {
+                guard let candidates = byMinY[bucket] else { continue }
+                if let match = candidates.first(where: {
+                    $0 !== a && abs(a.frame.minX - $0.frame.maxX) < 0.08 && abs(a.frame.minY - $0.frame.minY) < 0.5
+                }) {
+                    return match
+                }
+            }
+            return nil
+        }
+
+        var visited = Set<UUID>()
         var chains: [[CanvasItem]] = []
-        for start in ready where !hasPrev.contains(start.id) {
-            var chain = [start], seen: Set<UUID> = [start.id]
-            while let n = next(chain.last!), !seen.contains(n.id) { chain.append(n); seen.insert(n.id) }
+        for seed in ready where targetIDs.contains(seed.id) && !visited.contains(seed.id) {
+            var start = seed
+            var backSeen: Set<UUID> = [start.id]
+            while let p = prev(start), !backSeen.contains(p.id) {
+                start = p
+                backSeen.insert(p.id)
+            }
+            var chain = [start]
+            var seen: Set<UUID> = [start.id]
+            while let n = next(chain.last!), !seen.contains(n.id) {
+                chain.append(n)
+                seen.insert(n.id)
+            }
+            for c in chain { visited.insert(c.id) }
             chains.append(chain)
         }
         return chains
@@ -1074,16 +1407,13 @@ final class CanvasView: NSView {
 
     /// Another clip sits directly underneath this clip (layer stack).
     private func hasClipBelow(_ item: CanvasItem) -> Bool {
-        let f = item.frame
-        return items.contains {
-            $0 !== item && abs($0.frame.minY - f.maxY) < 0.5
-                && f.minX < $0.frame.maxX - 0.01 && $0.frame.minX < f.maxX - 0.01
-        }
+        ensureTopologyCache()
+        return cachedHasClipBelow.contains(item.id)
     }
 
     /// Where the clip starts in its chain and how long the entire chain lasts.
     private func chainContext(_ item: CanvasItem) -> (offset: Double, total: Double) {
-        for chain in clipChains() where chain.contains(where: { $0 === item }) {
+        for chain in clipChains(containing: [item.id]) where chain.contains(where: { $0 === item }) {
             var offset = 0.0
             for c in chain { if c === item { break }; offset += c.duration }
             return (offset, chain.reduce(0) { $0 + $1.duration })
@@ -1113,7 +1443,11 @@ final class CanvasView: NSView {
         registry[right.id] = right
         recordUndo(undoState, name: "Split")
         for i in groups.indices where groups[i].members.contains(item.id) { groups[i].members.insert(right.id) }
-        noAnimation { worldLayer.insertSublayer(right.layer, above: item.layer) }
+        noAnimation {
+            if item.layer.superlayer === worldLayer {
+                worldLayer.insertSublayer(right.layer, above: item.layer)
+            }
+        }
         selection = [right.id]
         playhead = (right.id, 0)
         noAnimation { updateOverlay() }
@@ -1721,7 +2055,7 @@ final class CanvasView: NSView {
             offset.x += p.x - last.x
             offset.y += p.y - last.y
             drag = .pan(last: p)
-            applyCamera()
+            applyCamera(scaleChanged: false, interactiveMotion: true)
         case .move(let start, let origins, let timelineBases):
             miniPlayer.hide()
             let w = toWorld(p)
@@ -1835,12 +2169,12 @@ final class CanvasView: NSView {
         let precise = event.hasPreciseScrollingDeltas
         if event.modifierFlags.contains(.command) || event.modifierFlags.contains(.control) {
             let dy = precise ? event.scrollingDeltaY : event.scrollingDeltaY * 8
-            zoom(to: scale * exp(dy * 0.01), around: p)
+            zoom(to: scale * exp(dy * 0.01), around: p, interactiveMotion: true)
         } else {
             let k: CGFloat = precise ? 1 : 10
             offset.x += event.scrollingDeltaX * k
             offset.y += event.scrollingDeltaY * k
-            applyCamera()
+            applyCamera(scaleChanged: false, interactiveMotion: true)
         }
     }
 
@@ -1848,7 +2182,7 @@ final class CanvasView: NSView {
     override func magnify(with event: NSEvent) {
         let p = location(event)
         lastMouse = p
-        zoom(to: scale * (1 + event.magnification), around: p)
+        zoom(to: scale * (1 + event.magnification), around: p, interactiveMotion: true)
     }
 
     // MARK: - Keyboard
@@ -2616,7 +2950,7 @@ final class CanvasView: NSView {
                 self.scale = sc
                 self.offset = CGPoint(x: self.viewCenter.x - c.x * sc, y: self.viewCenter.y - c.y * sc)
                 if p >= 1 { timer.invalidate(); self.cameraAnimation = nil }
-                self.applyCamera()
+                self.applyCamera(scaleChanged: true, interactiveMotion: p < 1)
             }
         }
     }
@@ -2644,7 +2978,11 @@ final class CanvasView: NSView {
 
         registry[clip.id] = clip
         if let i = items.firstIndex(where: { $0 === video }) { items.insert(clip, at: i + 1) } else { items.append(clip) }
-        noAnimation { worldLayer.insertSublayer(clip.layer, above: video.layer) }
+        noAnimation {
+            if video.layer.superlayer === worldLayer {
+                worldLayer.insertSublayer(clip.layer, above: video.layer)
+            }
+        }
         for i in groups.indices where groups[i].members.contains(video.id) { groups[i].members.insert(clip.id) }
         selection = [clip.id]
         noAnimation { updateOverlay() }
@@ -2776,6 +3114,7 @@ final class CanvasView: NSView {
 
         let keep = Set(snap.items.map(\.id))
         for item in items where !keep.contains(item.id) {
+            item.cancelFilmstrip()
             item.layer.removeFromSuperlayer()
             labels.removeValue(forKey: item.id)?.removeFromSuperlayer()
         }
@@ -2812,8 +3151,9 @@ final class CanvasView: NSView {
             return item
         }
         noAnimation {
-            for item in items { worldLayer.addSublayer(item.layer) } // layer order = clip order
+            worldLayer.sublayers?.forEach { $0.removeFromSuperlayer() }
         }
+        attachedWorldLayerIDs.removeAll()
         groups = snap.groups
         groupCounter = snap.groupCounter
 
@@ -3014,29 +3354,65 @@ final class CanvasView: NSView {
     }
 
     private func updateGroupHeaders(scale s: CGFloat) {
+        if groups.isEmpty && groupHeaders.isEmpty {
+            editingOutline.path = nil
+            return
+        }
+        let visibleBounds = bounds.insetBy(dx: -40, dy: -40)
+        var itemsByID: [UUID: CanvasItem] = [:]
+        itemsByID.reserveCapacity(items.count)
+        for item in items { itemsByID[item.id] = item }
+
         var alive = Set<UUID>()
         let editing = CGMutablePath()
         for g in groups {
-            guard let r = groupHeaderRect(g) else { continue }
+            var unionWorld: CGRect?
+            for memberID in g.members {
+                guard let frame = itemsByID[memberID]?.frame else { continue }
+                unionWorld = unionWorld.map { $0.union(frame) } ?? frame
+            }
+            guard let unionWorld else { continue }
             alive.insert(g.id)
+
+            let screenUnion = toScreen(unionWorld)
+            let r = CGRect(x: screenUnion.minX, y: screenUnion.minY - groupHeaderGap - groupHeaderHeight,
+                           width: screenUnion.width, height: groupHeaderHeight)
             let isEditing = g.id == editingGroupID
+            if isEditing {
+                let box = screenUnion.insetBy(dx: -groupPadding, dy: -groupPadding)
+                if box.intersects(visibleBounds) {
+                    editing.addRoundedRect(in: box, cornerWidth: objectCornerRadius, cornerHeight: objectCornerRadius)
+                }
+            }
+
+            guard r.intersects(visibleBounds) else {
+                if let existing = groupHeaders[g.id], !existing.layer.isHidden {
+                    existing.layer.isHidden = true
+                }
+                continue
+            }
+
             let isSelected = isEditing || g.members.isSubset(of: selection)
             let header = groupHeaders[g.id] ?? { let h = makeGroupHeader(scale: s); groupHeaders[g.id] = h; return h }()
             let style = Self.groupPalette[min(g.colorIndex, Self.groupPalette.count - 1)]
 
+            header.layer.isHidden = false
             header.layer.frame = r
             header.layer.backgroundColor = style.color.cgColor
             header.layer.borderWidth = isSelected ? 1.5 : 0
             header.text.contentsScale = s
+            let textString: String
             if let note = g.note, !note.isEmpty {
-                header.text.string = isEditing ? "\(g.name) · editing (Esc to exit)" : "\(g.name) — \(note)"
+                textString = isEditing ? "\(g.name) · editing (Esc to exit)" : "\(g.name) — \(note)"
             } else {
-                header.text.string = isEditing ? "\(g.name) · editing (Esc to exit)" : g.name
+                textString = isEditing ? "\(g.name) · editing (Esc to exit)" : g.name
+            }
+            if (header.text.string as? String) != textString {
+                header.text.string = textString
             }
             header.text.foregroundColor = style.text.cgColor
             header.text.frame = CGRect(x: 8, y: (r.height - 14) / 2, width: max(r.width - 16, 0), height: 14)
             header.text.isHidden = r.width < 40
-            if isEditing, let box = groupScreenRect(g) { editing.addRoundedRect(in: box, cornerWidth: objectCornerRadius, cornerHeight: objectCornerRadius) }
         }
         for (id, header) in groupHeaders where !alive.contains(id) {
             header.layer.removeFromSuperlayer()
@@ -3331,7 +3707,16 @@ final class CanvasView: NSView {
         stopPlayback()
         warmSequenceTask?.cancel()
         warmSequenceTask = nil
+        filmstripDebounceTask?.cancel()
+        filmstripDebounceTask = nil
+        FilmstripScheduler.shared.cancelAll()
         WaveformCache.shared.cancelPending()
+        lastVisibleIDs.removeAll()
+        attachedWorldLayerIDs.removeAll()
+        invalidateTopologyCache()
+        cachedAttachedByTimeline.removeAll()
+        cachedCornerMasks.removeAll()
+        cachedHasClipBelow.removeAll()
 
         var avGarbage: [AnyObject] = []
         if let seq = cachedSequence {
@@ -3521,6 +3906,47 @@ final class CanvasView: NSView {
         return data.count
     }
 
+    private struct ProbedMediaInfo: Sendable {
+        let duration: Double
+        let aspect: CGFloat
+        let hasVideo: Bool
+        let hasAudio: Bool
+    }
+
+    private struct SharedAssetBox: @unchecked Sendable {
+        let asset: AVURLAsset
+    }
+
+    private nonisolated static func probeMediaAsset(_ asset: AVURLAsset) async -> ProbedMediaInfo? {
+        do {
+            let cmDuration = try await asset.load(.duration)
+            let duration = cmDuration.seconds.isFinite ? cmDuration.seconds : 0
+
+            let videoTracks = (try? await asset.loadTracks(withMediaType: .video)) ?? []
+            var hasVideo = false
+            var aspect: CGFloat = 16.0 / 9.0
+            if let track = videoTracks.first,
+               let (natural, transform) = try? await track.load(.naturalSize, .preferredTransform) {
+                let rotated = CGRect(origin: .zero, size: natural).applying(transform)
+                let size = CGSize(width: abs(rotated.width), height: abs(rotated.height))
+                aspect = size.width / max(size.height, 1)
+                hasVideo = true
+            }
+
+            let audioTracks = (try? await asset.loadTracks(withMediaType: .audio)) ?? []
+            let hasAudio = !audioTracks.isEmpty
+
+            return ProbedMediaInfo(
+                duration: duration,
+                aspect: aspect,
+                hasVideo: hasVideo,
+                hasAudio: hasAudio
+            )
+        } catch {
+            return nil
+        }
+    }
+
     func loadProjectHeadless(from url: URL) async throws -> [String: Any] {
         guard activeTransaction == nil else {
             throw MCPError(message: "Cannot open a project while a transaction is active. Commit or roll back the transaction first.")
@@ -3551,15 +3977,70 @@ final class CanvasView: NSView {
                   let path = s.urlPath, !path.isEmpty else { return nil }
             return path
         })
-        let existingPaths: Set<String> = await Task.detached(priority: .userInitiated) {
+
+        let probeResult: (
+            existingPaths: Set<String>,
+            assetBoxes: [String: SharedAssetBox],
+            probes: [String: ProbedMediaInfo]
+        ) = await Task.detached(priority: .userInitiated) {
             let fm = FileManager.default
             var found: Set<String> = []
             found.reserveCapacity(mediaPaths.count)
+            var uniqueByStdPath: [String: URL] = [:]
+            uniqueByStdPath.reserveCapacity(mediaPaths.count)
+
             for path in mediaPaths where fm.fileExists(atPath: path) {
                 found.insert(path)
+                let fileURL = URL(fileURLWithPath: path)
+                let stdPath = fileURL.standardizedFileURL.path
+                if uniqueByStdPath[stdPath] == nil {
+                    uniqueByStdPath[stdPath] = fileURL
+                }
             }
-            return found
+
+            let uniqueEntries = Array(uniqueByStdPath)
+            var assetBoxes: [String: SharedAssetBox] = [:]
+            assetBoxes.reserveCapacity(uniqueEntries.count)
+            for (stdPath, fileURL) in uniqueEntries {
+                let asset = AVURLAsset(url: fileURL, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+                assetBoxes[stdPath] = SharedAssetBox(asset: asset)
+            }
+
+            var probes: [String: ProbedMediaInfo] = [:]
+            probes.reserveCapacity(uniqueEntries.count)
+            let maxConcurrent = 8
+
+            await withTaskGroup(of: (String, ProbedMediaInfo?).self) { group in
+                var nextIdx = 0
+                func enqueueNext() {
+                    guard nextIdx < uniqueEntries.count else { return }
+                    let (stdPath, _) = uniqueEntries[nextIdx]
+                    nextIdx += 1
+                    guard let box = assetBoxes[stdPath] else { return }
+                    group.addTask {
+                        let info = await Self.probeMediaAsset(box.asset)
+                        return (stdPath, info)
+                    }
+                }
+
+                for _ in 0..<min(maxConcurrent, uniqueEntries.count) {
+                    enqueueNext()
+                }
+
+                for await (stdPath, info) in group {
+                    if let info {
+                        probes[stdPath] = info
+                    }
+                    enqueueNext()
+                }
+            }
+
+            return (found, assetBoxes, probes)
         }.value
+
+        let existingPaths = probeResult.existingPaths
+        var sharedAssets: [String: AVURLAsset] = probeResult.assetBoxes.mapValues(\.asset)
+        let probes = probeResult.probes
 
         var missingFiles: [String] = []
         var missingSeen: Set<String> = []
@@ -3583,35 +4064,55 @@ final class CanvasView: NSView {
                 block.trackEnvelopeBottom = max(block.timelineBaseY + Timeline.defaultClipHeight * 1.5, savedRect.maxY)
                 registry[block.id] = block
                 items.append(block)
-                noAnimation { worldLayer.addSublayer(block.layer) }
 
             case "video", "audio":
                 let mediaPath = s.urlPath ?? ""
                 let mediaURL = URL(fileURLWithPath: mediaPath)
+                let stdPath = mediaURL.standardizedFileURL.path
                 let exists = !mediaPath.isEmpty && existingPaths.contains(mediaPath)
                 if !exists, !mediaPath.isEmpty, missingSeen.insert(mediaPath).inserted {
                     missingFiles.append(mediaPath)
                 }
+                let sharedAsset = exists ? sharedAssets[stdPath] : nil
                 let item = s.kind == "audio"
-                    ? CanvasItem(id: s.id, audioFileAt: mediaURL, origin: savedRect.origin)
-                    : CanvasItem(id: s.id, url: mediaURL, origin: savedRect.origin)
+                    ? CanvasItem(id: s.id, audioFileAt: mediaURL, origin: savedRect.origin, asset: sharedAsset)
+                    : CanvasItem(id: s.id, url: mediaURL, origin: savedRect.origin, asset: sharedAsset)
                 registry[item.id] = item
                 items.append(item)
-                noAnimation { worldLayer.addSublayer(item.layer) }
 
-                await item.load(skipPoster: true)
+                if exists, let probe = probes[stdPath] {
+                    item.applyPreloadedMetadata(
+                        duration: probe.duration,
+                        aspect: probe.aspect,
+                        hasVideo: probe.hasVideo,
+                        hasAudio: probe.hasAudio
+                    )
+                } else {
+                    item.applyPreloadedMetadata(
+                        duration: 0,
+                        aspect: 16.0 / 9.0,
+                        hasVideo: false,
+                        hasAudio: false
+                    )
+                }
+
                 if item.state == .ready {
                     readyCount += 1
                     if let sa = s.audio {
                         let aURL = URL(fileURLWithPath: sa.urlPath)
-                        let asset: AVURLAsset
-                        if aURL.standardizedFileURL == mediaURL.standardizedFileURL {
-                            asset = item.asset
+                        let aStdPath = aURL.standardizedFileURL.path
+                        let audioAsset: AVURLAsset
+                        if aStdPath == stdPath {
+                            audioAsset = item.asset
+                        } else if let cachedAudioAsset = sharedAssets[aStdPath] {
+                            audioAsset = cachedAudioAsset
                         } else {
-                            asset = AVURLAsset(url: aURL, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+                            let newAsset = AVURLAsset(url: aURL, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+                            sharedAssets[aStdPath] = newAsset
+                            audioAsset = newAsset
                         }
                         item.audio = LinkedAudio(
-                            asset: asset,
+                            asset: audioAsset,
                             url: aURL,
                             zero: sa.zero,
                             rangeStart: sa.rangeStart,
@@ -3684,6 +4185,7 @@ final class CanvasView: NSView {
         window?.undoManager?.removeAllActions()
 
         applyCamera()
+        syncTranscriptPanelIfVisible()
         return [
             "path": url.path,
             "item_count": items.count,

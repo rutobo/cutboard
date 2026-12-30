@@ -59,7 +59,17 @@ final class WaveformCache {
         let op = BlockOperation()
         op.addExecutionBlock { [weak self, weak op] in
             if op?.isCancelled ?? true { return }
-            let result = WaveformCache.computeSync(url, isCancelled: { op?.isCancelled ?? true })
+            let result: [Float]?
+            if let cached = MediaCache.shared.loadWaveform(for: url) {
+                result = cached
+            } else {
+                let computed = WaveformCache.computeSync(url, isCancelled: { op?.isCancelled ?? true })
+                if op?.isCancelled ?? true { return }
+                if let computed {
+                    MediaCache.shared.saveWaveform(computed, for: url)
+                }
+                result = computed
+            }
             if op?.isCancelled ?? true { return }
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
