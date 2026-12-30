@@ -6,6 +6,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var canvas: CanvasView!
     private let settingsAccessory = SettingsAccessory()
     private var mcpServer: MCPIPCServer?
+    private var mcpActivity: NSObjectProtocol?
 
     @objc func showSettings(_ sender: Any?) {
         settingsAccessory.toggle(sender)
@@ -47,11 +48,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         server.start()
         mcpServer = server
+        mcpActivity = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+            reason: "Cutboard MCP IPC Server"
+        )
 
         NSApp.activate(ignoringOtherApps: true)
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        if let act = mcpActivity {
+            ProcessInfo.processInfo.endActivity(act)
+            mcpActivity = nil
+        }
         mcpServer?.stop()
     }
 

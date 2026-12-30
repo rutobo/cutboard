@@ -26,27 +26,51 @@ extension CanvasView {
         return raw as? Bool
     }
 
+    private static let skipBeforeSnapshotTools: Set<String> = [
+        "open_project",
+        "save_project",
+        "get_state",
+        "get_transcript",
+        "search_transcript",
+        "list_markers",
+        "list_whisper_models",
+        "get_selection_context",
+        "validate_timeline",
+        "render_contact_sheet",
+        "render_timeline_sheet",
+        "inspect_cuts",
+        "analyze_audio",
+        "detect_scenes",
+        "export_timeline",
+        "export_fcpxml",
+        "zoom_to_fit",
+        "focus_items",
+        "toggle_transcript_panel",
+    ]
+
     func handleMCPTool(name: String, args: [String: Any]) async -> Result<[String: Any], MCPError> {
         if mcpTopLevelDepth > 0 {
             return await dispatchMCPTool(name: name, args: args)
         }
-        let beforeSnap = snapshot()
+        let beforeSnap: Snapshot? = Self.skipBeforeSnapshotTools.contains(name) ? nil : snapshot()
         beginMCPActivity(tool: name)
         mcpTopLevelDepth += 1
         defer { mcpTopLevelDepth -= 1 }
 
         let result = await dispatchMCPTool(name: name, args: args)
 
-        let beforeByID = Dictionary(uniqueKeysWithValues: beforeSnap.items.map { ($0.id, $0) })
-        let afterItems = snapshot().items
         var touchedIDs = Set<UUID>()
-        for st in afterItems {
-            if let prev = beforeByID[st.id] {
-                if prev != st {
+        if let beforeSnap {
+            let beforeByID = Dictionary(uniqueKeysWithValues: beforeSnap.items.map { ($0.id, $0) })
+            let afterItems = snapshot().items
+            for st in afterItems {
+                if let prev = beforeByID[st.id] {
+                    if prev != st {
+                        touchedIDs.insert(st.id)
+                    }
+                } else {
                     touchedIDs.insert(st.id)
                 }
-            } else {
-                touchedIDs.insert(st.id)
             }
         }
         endMCPActivity(tool: name, touchedIDs: touchedIDs)
@@ -946,16 +970,23 @@ extension CanvasView {
         case "list_whisper_models":
             let mgr = WhisperModelManager.shared
             let models: [[String: Any]] = WhisperModelSpec.all.map { spec in
-                [
+                var entry: [String: Any] = [
                     "id": spec.id,
+                    "engine": spec.engine.rawValue,
                     "title": spec.title,
                     "size": spec.sizeLabel,
                     "note": spec.note,
                     "downloaded": mgr.isDownloaded(spec.id),
                     "selected": mgr.selectedModelID == spec.id,
                 ]
+                if let languages = spec.languages {
+                    entry["languages"] = languages
+                }
+                return entry
             }
             return .success([
+                "selected_engine": mgr.selectedEngine.rawValue,
+                "engines": SpeechEngine.allCases.map(\.rawValue),
                 "selected_model_id": mgr.selectedModelID,
                 "selected_language": mgr.selectedLanguageCode,
                 "downloading_model_id": mgr.downloadingModelID ?? NSNull(),
@@ -968,13 +999,17 @@ extension CanvasView {
             let mgr = WhisperModelManager.shared
             let targetID = (args["model_id"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? mgr.selectedModelID
             let shouldSelect = args["select"] as? Bool ?? true
+            let engine = WhisperModelSpec.engine(for: targetID)
             do {
                 let folder = try await mgr.download(modelID: targetID)
-                if shouldSelect, WhisperModelSpec.all.contains(where: { $0.id == targetID }) {
+                let canSelect = WhisperModelSpec.all.contains(where: { $0.id == targetID })
+                    || TinyASREngine.validPackName(from: targetID) != nil
+                if shouldSelect, canSelect {
                     mgr.selectedModelID = targetID
                 }
                 return .success([
                     "model_id": targetID,
+                    "engine": engine.rawValue,
                     "folder": folder.path,
                     "selected": mgr.selectedModelID == targetID,
                 ])
@@ -1008,10 +1043,30 @@ extension CanvasView {
             guard FileManager.default.fileExists(atPath: url.path) else {
                 return .failure(.init(message: "File not found: \(url.path)"))
             }
+            let engine: SpeechEngine?
+            if let rawEngine = (args["engine"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !rawEngine.isEmpty {
+                guard let parsed = SpeechEngine(rawValue: rawEngine.lowercased()) else {
+                    let valid = SpeechEngine.allCases.map(\.rawValue).joined(separator: ", ")
+                    return .failure(.init(message: "Invalid speech engine '\(rawEngine)'. Valid options: \(valid)."))
+                }
+                engine = parsed
+            } else {
+                engine = nil
+            }
             let language = args["language"] as? String
             let modelID = args["model_id"] as? String
+            let context = args["context"] as? String
             let autoDownload = args["auto_download"] as? Bool ?? false
             let wordTimestamps = args["word_timestamps"] as? Bool ?? true
+            let progressTargets: [CanvasItem]
+            if let targetClip {
+                progressTargets = [targetClip]
+            } else {
+                let stdPath = url.standardizedFileURL.path
+                progressTargets = items.filter { !$0.isTimeline && $0.url.standardizedFileURL.path == stdPath }
+            }
+            for c in progressTargets { c.transcriptionProgress = 0.05 }
             do {
                 let out = try await WhisperModelManager.shared.transcribe(
                     url: url,
@@ -1019,16 +1074,25 @@ extension CanvasView {
                     duration: durSec,
                     language: language,
                     modelID: modelID,
+                    engine: engine,
+                    context: context,
                     autoDownload: autoDownload,
-                    wordTimestamps: wordTimestamps
+                    wordTimestamps: wordTimestamps,
+                    onProgress: { p in
+                        Task { @MainActor in
+                            for c in progressTargets { c.transcriptionProgress = p }
+                        }
+                    }
                 )
                 let before = snapshot()
                 applySubtitles(out.segments, to: targetClip, matchingURL: targetClip == nil ? url : nil)
                 if before != snapshot() {
                     recordUndo(before, name: "Transcribe")
                 }
+                finishTranscriptionProgress(on: progressTargets, succeeded: true)
                 let hasWordTimestamps = out.segments.contains { !($0.words?.isEmpty ?? true) }
                 return .success([
+                    "engine": WhisperModelSpec.engine(for: out.model).rawValue,
                     "model": out.model,
                     "language": out.language,
                     "text": out.text,
@@ -1037,8 +1101,10 @@ extension CanvasView {
                     "segments": out.segments.map { mcpTranscriptSegment($0, includeWords: wordTimestamps) },
                 ])
             } catch let err as MCPError {
+                finishTranscriptionProgress(on: progressTargets, succeeded: false)
                 return .failure(err)
             } catch {
+                finishTranscriptionProgress(on: progressTargets, succeeded: false)
                 return .failure(.init(message: "Transcription failed: \(error.localizedDescription)"))
             }
 
@@ -3226,30 +3292,62 @@ extension CanvasView {
     // MARK: - FCPXML Import (DaVinci Resolve / Final Cut Pro)
 
     func importFCPXMLInteractive(_ url: URL, at anchor: CGPoint) {
+        importFCPXMLsInteractive([url], at: anchor, focusOnSuccess: false)
+    }
+
+    func importFCPXMLsInteractive(_ urls: [URL], at anchor: CGPoint?, focusOnSuccess: Bool = false) {
+        guard !urls.isEmpty else { return }
         Task { @MainActor [weak self] in
             guard let self else { return }
-            let result = await self.importFCPXML(url, at: anchor, applyFrameRate: true)
-            switch result {
-            case .success(let info):
-                let missing = (info["missing_files"] as? [String]) ?? []
-                if !missing.isEmpty, let window = self.window {
-                    let alert = NSAlert()
-                    alert.alertStyle = .informational
-                    alert.messageText = "FCPXML Imported with Missing Files"
-                    let imported = info["imported_count"] as? Int ?? 0
-                    let preview = missing.prefix(6).joined(separator: "\n")
-                    let tail = missing.count > 6 ? "\n…and \(missing.count - 6) more" : ""
-                    alert.informativeText = "Loaded clips: \(imported). Missing on disk: \(missing.count).\n\n\(preview)\(tail)"
-                    alert.beginSheetModal(for: window, completionHandler: nil)
+            var lastBlockID: UUID?
+            var totalImported = 0
+            var allMissing: [String] = []
+            var missingSeen: Set<String> = []
+            var failures: [String] = []
+
+            for url in urls {
+                let result = await self.importFCPXML(url, at: anchor, applyFrameRate: true)
+                switch result {
+                case .success(let info):
+                    totalImported += (info["imported_count"] as? Int) ?? 0
+                    if let tlDict = info["timeline"] as? [String: Any],
+                       let idStr = tlDict["id"] as? String,
+                       let id = UUID(uuidString: idStr) {
+                        lastBlockID = id
+                    }
+                    let missing = (info["missing_files"] as? [String]) ?? []
+                    for path in missing where missingSeen.insert(path).inserted {
+                        allMissing.append(path)
+                    }
+                case .failure(let err):
+                    failures.append("\(url.lastPathComponent): \(err.message)")
                 }
-            case .failure(let err):
-                if let window = self.window {
-                    let alert = NSAlert()
-                    alert.alertStyle = .warning
-                    alert.messageText = "Failed to Import FCPXML"
-                    alert.informativeText = err.message
-                    alert.beginSheetModal(for: window, completionHandler: nil)
-                }
+            }
+
+            if focusOnSuccess, let blockID = lastBlockID, let block = self.item(with: blockID) {
+                let frames = [block.frame] + self.attachedClips(to: block).map(\.frame)
+                let union = frames.dropFirst().reduce(frames[0]) { $0.union($1) }
+                let pad: CGFloat = 100
+                let avail = CGSize(width: max(self.bounds.width - pad * 2, 50),
+                                   height: max(self.bounds.height - pad * 2, 50))
+                let s = min(max(min(avail.width / union.width, avail.height / union.height), self.minScale), 1)
+                self.animateCamera(toScale: s, center: CGPoint(x: union.midX, y: union.midY))
+            }
+
+            if !failures.isEmpty, let window = self.window {
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = "Failed to Import FCPXML"
+                alert.informativeText = failures.joined(separator: "\n")
+                alert.beginSheetModal(for: window, completionHandler: nil)
+            } else if !allMissing.isEmpty, let window = self.window {
+                let alert = NSAlert()
+                alert.alertStyle = .informational
+                alert.messageText = "FCPXML Imported with Missing Files"
+                let preview = allMissing.prefix(6).joined(separator: "\n")
+                let tail = allMissing.count > 6 ? "\n…and \(allMissing.count - 6) more" : ""
+                alert.informativeText = "Loaded clips: \(totalImported). Missing on disk: \(allMissing.count).\n\n\(preview)\(tail)"
+                alert.beginSheetModal(for: window, completionHandler: nil)
             }
         }
     }
@@ -3266,11 +3364,28 @@ extension CanvasView {
             ProjectSettings.shared.frameRate = rate
         }
 
+        let existingTimelines = items.filter(\.isTimeline)
+        var existingBottomY: CGFloat? = nil
+        var lowestTimelineX: CGFloat? = nil
+        for tl in existingTimelines {
+            let attachedMaxY = attachedClips(to: tl).map(\.frame.maxY).max() ?? tl.frame.maxY
+            let bottom = max(tl.frame.maxY, tl.trackEnvelopeBottom, tl.timelineBaseY + Timeline.defaultClipHeight * 1.5, attachedMaxY)
+            if existingBottomY == nil || bottom > existingBottomY! {
+                existingBottomY = bottom
+                lowestTimelineX = tl.frame.minX
+            }
+        }
+
         let size = CanvasItem.timelineSize
-        let center = anchor ?? toWorld(viewCenter)
         recordUndo(snapshot(), name: "Import FCPXML")
 
-        let blockOrigin = Timeline.snap(CGPoint(x: center.x - size.width / 2, y: center.y - size.height / 2))
+        let blockOrigin: CGPoint
+        if anchor == nil, let baseX = lowestTimelineX, let bottomY = existingBottomY {
+            blockOrigin = Timeline.snap(CGPoint(x: baseX, y: bottomY + Timeline.defaultClipHeight))
+        } else {
+            let center = anchor ?? toWorld(viewCenter)
+            blockOrigin = Timeline.snap(CGPoint(x: center.x - size.width / 2, y: center.y - size.height / 2))
+        }
         let block = CanvasItem(timelineAt: blockOrigin)
         block.title = project.name
         registry[block.id] = block
@@ -3330,6 +3445,29 @@ extension CanvasView {
                 entry.item.trackLayer = lane
                 block.expandTrackEnvelope(for: entry.item.frame)
                 placed.append(entry.item)
+            }
+        }
+
+        // Ensure the imported timeline (including any upper tracks on lane > 0) never overlaps existing timelines.
+        if let bottomY = existingBottomY {
+            let minAllowedTopY = Timeline.snap(bottomY + Timeline.defaultClipHeight)
+            let importedTopY = ([block.frame.minY] + placed.map(\.frame.minY)).min() ?? block.frame.minY
+            if anchor == nil || importedTopY < minAllowedTopY {
+                var deltaY = Timeline.snap(minAllowedTopY - importedTopY)
+                if importedTopY + deltaY < minAllowedTopY {
+                    deltaY += Timeline.secondWidth
+                }
+                if abs(deltaY) > 0.001 {
+                    noAnimation {
+                        block.frame.origin.y += deltaY
+                        block.timelineBaseY += deltaY
+                        block.trackEnvelopeTop += deltaY
+                        block.trackEnvelopeBottom += deltaY
+                        for clip in placed {
+                            clip.frame.origin.y += deltaY
+                        }
+                    }
+                }
             }
         }
 

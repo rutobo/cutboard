@@ -18,6 +18,7 @@ enum MainMenu {
         // File
         let file = NSMenu(title: "File")
         file.addItem(withTitle: "New Project", action: #selector(CanvasView.newProject(_:)), keyEquivalent: "n")
+        file.addItem(withTitle: "Open Project…", action: #selector(CanvasView.openProject(_:)), keyEquivalent: "o")
         file.addItem(withTitle: "Save Project…", action: #selector(CanvasView.saveProject(_:)), keyEquivalent: "s")
         file.addItem(.separator())
         file.addItem(withTitle: "Import Video or Audio…", action: #selector(CanvasView.importVideo(_:)), keyEquivalent: "i")
@@ -62,6 +63,8 @@ enum MainMenu {
         view.addItem(withTitle: "Zoom to Fit", action: #selector(CanvasView.zoomToFit(_:)), keyEquivalent: "1")
         view.addItem(.separator())
         view.addItem(withTitle: "Floating Preview", action: #selector(CanvasView.togglePreview(_:)), keyEquivalent: "p")
+            .keyEquivalentModifierMask = [.command, .shift]
+        view.addItem(withTitle: "Fullscreen Preview", action: #selector(CanvasView.toggleFullscreenPreview(_:)), keyEquivalent: "f")
             .keyEquivalentModifierMask = [.command, .shift]
         view.addItem(withTitle: "Timeline Transcript", action: #selector(CanvasView.toggleTranscriptPanel(_:)), keyEquivalent: "t")
             .keyEquivalentModifierMask = [.command, .shift]

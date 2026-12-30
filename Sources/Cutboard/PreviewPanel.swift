@@ -10,6 +10,11 @@ final class PreviewPanel: NSPanel {
     private let videoView: PreviewVideoView
     private var aspect: CGFloat = 0
 
+    var onRequestFullscreen: (() -> Void)? {
+        get { videoView.onRequestFullscreen }
+        set { videoView.onRequestFullscreen = newValue }
+    }
+
     init(player: AVPlayer) {
         videoView = PreviewVideoView(player: player)
         super.init(contentRect: NSRect(x: 0, y: 0, width: 480, height: 270),
@@ -34,6 +39,26 @@ final class PreviewPanel: NSPanel {
 
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
+
+    override func orderFront(_ sender: Any?) {
+        videoView.attachPlayer()
+        super.orderFront(sender)
+    }
+
+    override func makeKeyAndOrderFront(_ sender: Any?) {
+        videoView.attachPlayer()
+        super.makeKeyAndOrderFront(sender)
+    }
+
+    override func orderOut(_ sender: Any?) {
+        videoView.detachPlayer()
+        super.orderOut(sender)
+    }
+
+    override func close() {
+        videoView.detachPlayer()
+        super.close()
+    }
 
     /// Match aspect ratio to the clip while preserving window width.
     func setAspect(_ a: CGFloat) {
@@ -60,20 +85,30 @@ final class PreviewPanel: NSPanel {
 /// Video + timecode + progress bar + subtitles.
 @MainActor
 private final class PreviewVideoView: NSView {
+    var onRequestFullscreen: (() -> Void)?
+
+    private weak var sharedPlayer: AVPlayer?
     private let playerLayer: AVPlayerLayer
     private let timeLabel = CATextLayer()
     private let barBackground = CALayer()
     private let barFill = CALayer()
+    private let fullscreenLayer = CALayer()
+    private let fullscreenIcon = CALayer()
+    private let fullscreenSize: CGFloat = 26
     private let subtitleBackground = CALayer()
     private let subtitleLabel = CATextLayer()
     private var currentSubtitle: String?
     private var fraction: CGFloat = 0
+    private var isHovered = false
+    private var trackingArea: NSTrackingArea?
 
     override var isFlipped: Bool { true }
-    override var mouseDownCanMoveWindow: Bool { true }
+    override var mouseDownCanMoveWindow: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     init(player: AVPlayer) {
-        playerLayer = AVPlayerLayer(player: player)
+        sharedPlayer = player
+        playerLayer = AVPlayerLayer(player: nil)
         super.init(frame: .zero)
         wantsLayer = true
         layer?.backgroundColor = NSColor.black.cgColor
@@ -107,7 +142,23 @@ private final class PreviewVideoView: NSView {
         subtitleBackground.addSublayer(subtitleLabel)
         layer?.addSublayer(subtitleBackground)
 
-        for l in [playerLayer, timeLabel, barBackground, barFill, subtitleBackground, subtitleLabel] as [CALayer] {
+        fullscreenLayer.backgroundColor = NSColor(white: 0, alpha: 0.58).cgColor
+        fullscreenLayer.borderWidth = 1
+        fullscreenLayer.borderColor = NSColor(white: 1, alpha: 0.24).cgColor
+        fullscreenLayer.cornerRadius = 6
+        fullscreenLayer.isHidden = true
+        let fsCfg = NSImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
+            .applying(NSImage.SymbolConfiguration(hierarchicalColor: .white))
+        fullscreenIcon.contents = NSImage(
+            systemSymbolName: "arrow.up.left.and.arrow.down.right",
+            accessibilityDescription: "Fullscreen Preview"
+        )?.withSymbolConfiguration(fsCfg)
+        fullscreenIcon.contentsGravity = .resizeAspect
+        fullscreenLayer.addSublayer(fullscreenIcon)
+        layer?.addSublayer(fullscreenLayer)
+
+        for l in [playerLayer, timeLabel, barBackground, barFill,
+                  fullscreenLayer, fullscreenIcon, subtitleBackground, subtitleLabel] as [CALayer] {
             l.actions = ["position": NSNull(), "bounds": NSNull(), "contents": NSNull(), "hidden": NSNull(), "frame": NSNull()]
         }
     }
@@ -119,6 +170,52 @@ private final class PreviewVideoView: NSView {
         let s = window?.backingScaleFactor ?? 2
         timeLabel.contentsScale = s
         subtitleLabel.contentsScale = s
+        fullscreenIcon.contentsScale = s
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingArea {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        setHovered(true)
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        setHovered(true)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        setHovered(false)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        let p = convert(event.locationInWindow, from: nil)
+        if !fullscreenLayer.isHidden && fullscreenLayer.frame.insetBy(dx: -4, dy: -4).contains(p) {
+            onRequestFullscreen?()
+            return
+        }
+        window?.performDrag(with: event)
+    }
+
+    private func setHovered(_ hovered: Bool) {
+        guard isHovered != hovered else { return }
+        isHovered = hovered
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        fullscreenLayer.isHidden = !hovered
+        CATransaction.commit()
     }
 
     override func layout() {
@@ -129,6 +226,20 @@ private final class PreviewVideoView: NSView {
         barBackground.frame = CGRect(x: 0, y: bounds.height - 3, width: bounds.width, height: 3)
         barFill.frame = CGRect(x: 0, y: bounds.height - 3, width: bounds.width * fraction, height: 3)
         timeLabel.frame.origin = CGPoint(x: 8, y: bounds.height - 3 - 8 - 19)
+        fullscreenLayer.frame = CGRect(
+            x: bounds.width - 8 - fullscreenSize,
+            y: bounds.height - 3 - 8 - fullscreenSize,
+            width: fullscreenSize,
+            height: fullscreenSize
+        )
+        let iconSize: CGFloat = 14
+        fullscreenIcon.frame = CGRect(
+            x: ((fullscreenSize - iconSize) / 2).rounded(),
+            y: ((fullscreenSize - iconSize) / 2).rounded(),
+            width: iconSize,
+            height: iconSize
+        )
+        fullscreenLayer.isHidden = !isHovered
         layoutSubtitle()
         CATransaction.commit()
     }
@@ -174,7 +285,29 @@ private final class PreviewVideoView: NSView {
         subtitleLabel.frame = CGRect(x: padX, y: padY, width: textW, height: textH)
     }
 
+    func attachPlayer() {
+        if playerLayer.player !== sharedPlayer {
+            playerLayer.player = sharedPlayer
+        }
+    }
+
+    func detachPlayer() {
+        if playerLayer.player != nil {
+            playerLayer.player = nil
+        }
+    }
+
     func update(time: Double, duration: Double, text custom: String? = nil) {
+        if duration <= 0, custom == nil {
+            fraction = 0
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            timeLabel.isHidden = true
+            timeLabel.string = ""
+            barFill.frame = CGRect(x: 0, y: bounds.height - 3, width: 0, height: 3)
+            CATransaction.commit()
+            return
+        }
         let rate = ProjectSettings.shared.frameRate
         let text = custom ?? "\(rate.timecode(time)) / \(rate.timecode(duration))"
         fraction = duration > 0 ? CGFloat(min(max(time / duration, 0), 1)) : 0

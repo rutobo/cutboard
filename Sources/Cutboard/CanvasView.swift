@@ -51,6 +51,8 @@ final class CanvasView: NSView {
     private let clipSnapDistance: CGFloat = 10
     private var infoPopover: NSPopover?
     private var previewPanel: PreviewPanel?
+    private var fullscreenWindow: FullscreenPreviewWindow?
+    private var restorePreviewAfterFullscreen = false
     private var transcriptPanel: TranscriptPanel?
     var currentProjectURL: URL?
 
@@ -66,6 +68,28 @@ final class CanvasView: NSView {
     private var playingOriginX: CGFloat = 0
     private var playbackTask: Task<Void, Never>?
     private var warmSequenceTask: Task<Void, Never>?
+    private var projectEpoch: UInt64 = 0
+    private var activeUITranscriptionTasks: [UUID: Task<Void, Never>] = [:]
+
+    private final class UncheckedAVBox: @unchecked Sendable {
+        let handles: [AnyObject]
+        init(_ handles: [AnyObject]) { self.handles = handles }
+    }
+
+    private func releaseAVHandlesOffMain(_ handles: [AnyObject]) {
+        guard !handles.isEmpty else { return }
+        let box = UncheckedAVBox(handles)
+        DispatchQueue.global(qos: .utility).async {
+            for obj in box.handles {
+                if let gen = obj as? AVAssetImageGenerator {
+                    gen.cancelAllCGImageGeneration()
+                } else if let asset = obj as? AVAsset {
+                    asset.cancelLoading()
+                }
+            }
+            _ = box.handles
+        }
+    }
     struct SequenceClipKey: Equatable {
         let id: UUID
         let start: Double
@@ -255,6 +279,9 @@ final class CanvasView: NSView {
         miniPlayer.onAttach = { [weak self] item in
             self?.previewPanel?.setAspect(item.aspect)
         }
+        miniPlayer.onPlayingChanged = { [weak self] playing in
+            self?.fullscreenWindow?.setPlaying(playing)
+        }
         miniPlayer.onTime = { [weak self] time, duration in
             guard let self else { return }
             // During playback, time is composition time: find the topmost clip at this moment and its local time.
@@ -265,10 +292,15 @@ final class CanvasView: NSView {
             } else {
                 refreshActiveSubtitle()
             }
-            guard let panel = previewPanel, panel.isVisible else { return }
             let total = miniPlayer.displayTotal > 0 ? miniPlayer.displayTotal : duration
-            panel.show(name: miniPlayer.currentName, time: miniPlayer.displayOffset + time, duration: total,
-                       text: miniPlayer.labelOverride)
+            if let panel = previewPanel, panel.isVisible {
+                panel.show(name: miniPlayer.currentName, time: miniPlayer.displayOffset + time, duration: total,
+                           text: miniPlayer.labelOverride)
+            }
+            if let fs = fullscreenWindow, fs.isVisible {
+                fs.show(name: miniPlayer.currentName, time: miniPlayer.displayOffset + time, duration: total,
+                        text: miniPlayer.labelOverride)
+            }
         }
         miniPlayer.onPlaybackEnded = { [weak self] in
             guard let self, let last = playingChain.max(by: {
@@ -549,13 +581,13 @@ final class CanvasView: NSView {
         let rate = ProjectSettings.shared.frameRate
         let framePx = secondPx / CGFloat(rate.fps)
 
-        struct Spec { let ruler: CGRect; let originX: CGFloat; let duration: Double; let k: CGFloat }
+        struct Spec { let ruler: CGRect; let originX: CGFloat; let duration: Double; let k: CGFloat; var flatLeft: Bool = false }
         var specs: [Spec] = []
 
         let timeline = timelineRulers()
         let attachedIDs = Set(timeline.flatMap { $0.clips.map(\.id) })
         for tl in timeline {
-            specs.append(Spec(ruler: tl.rect, originX: tl.rect.minX, duration: tl.duration, k: tl.k))
+            specs.append(Spec(ruler: tl.rect, originX: tl.rect.minX, duration: tl.duration, k: tl.k, flatLeft: true))
         }
 
         // Regular clip rulers only appear while one second is at least 8 screen points wide.
@@ -602,7 +634,10 @@ final class CanvasView: NSView {
             ctx.setStrokeColor(NSColor(white: 1, alpha: 0.12).cgColor)
             ctx.setLineWidth(1)
             let cr = min(objectCornerRadius, ruler.height / 2)
-            ctx.addPath(CGPath(roundedRect: ruler.insetBy(dx: 0.5, dy: 0.5), cornerWidth: cr, cornerHeight: cr, transform: nil))
+            let rulerMask: CACornerMask = spec.flatLeft
+                ? [.layerMaxXMinYCorner, .layerMaxXMaxYCorner]
+                : [.layerMinXMinYCorner, .layerMaxXMinYCorner, .layerMinXMaxYCorner, .layerMaxXMaxYCorner]
+            ctx.addPath(roundedRectPath(ruler.insetBy(dx: 0.5, dy: 0.5), radius: cr, mask: rulerMask))
             ctx.drawPath(using: .fillStroke)
 
             // Labels and ticks scale up with the ruler height.
@@ -737,10 +772,11 @@ final class CanvasView: NSView {
         let s = window?.backingScaleFactor ?? 2
         for item in items {
             let label = labels[item.id] ?? makeLabel(for: item, scale: s)
-            let r = toScreen(item.frame)
+            let r = toScreen(item.visualFrame)
             // Clip layer lives in world space and scales with zoom — divide radius by scale
             // so it always looks the same on screen.
             item.layer.cornerRadius = min(objectCornerRadius, r.width / 2, r.height / 2) / scale
+            item.layer.maskedCorners = cornerMask(for: item)
             item.setAudioGap(2 / scale) // gap between video and audio is 2 screen points
             item.setScreenScale(scale)  // frame dividers keep constant thickness
             if item.isTimeline {
@@ -892,6 +928,66 @@ final class CanvasView: NSView {
         }
     }
 
+    /// Returns which corners should remain rounded for `item`.
+    /// When a Timeline block's right edge meets a clip's left edge, both meeting edges become square.
+    private func cornerMask(for item: CanvasItem) -> CACornerMask {
+        let all: CACornerMask = [.layerMinXMinYCorner, .layerMaxXMinYCorner,
+                                 .layerMinXMaxYCorner, .layerMaxXMaxYCorner]
+        let tol: CGFloat = 0.5
+        if item.isTimeline {
+            let blockRect = item.visualFrame
+            let meetsClipOnRight = items.contains { c in
+                !c.isTimeline && c.state == .ready && c.duration > 0
+                    && abs(c.frame.minX - item.frame.maxX) <= tol
+                    && c.frame.minY < blockRect.maxY - tol
+                    && c.frame.maxY > blockRect.minY + tol
+            }
+            return meetsClipOnRight ? [.layerMinXMinYCorner, .layerMinXMaxYCorner] : all
+        }
+        guard item.state == .ready && item.duration > 0 else { return all }
+        let meetsTimelineOnLeft = items.contains { b in
+            b.isTimeline
+                && abs(item.frame.minX - b.frame.maxX) <= tol
+                && item.frame.minY < b.visualFrame.maxY - tol
+                && item.frame.maxY > b.visualFrame.minY + tol
+        }
+        return meetsTimelineOnLeft ? [.layerMaxXMinYCorner, .layerMaxXMaxYCorner] : all
+    }
+
+    /// Rounded rect path respecting per-corner mask in flipped (top-left origin) coordinates.
+    private func roundedRectPath(_ r: CGRect, radius: CGFloat, mask: CACornerMask) -> CGPath {
+        let maxR = max(0, min(radius, r.width / 2, r.height / 2))
+        let tl: CGFloat = mask.contains(.layerMinXMinYCorner) ? maxR : 0
+        let tr: CGFloat = mask.contains(.layerMaxXMinYCorner) ? maxR : 0
+        let br: CGFloat = mask.contains(.layerMaxXMaxYCorner) ? maxR : 0
+        let bl: CGFloat = mask.contains(.layerMinXMaxYCorner) ? maxR : 0
+
+        let p = CGMutablePath()
+        p.move(to: CGPoint(x: r.minX + tl, y: r.minY))
+        p.addLine(to: CGPoint(x: r.maxX - tr, y: r.minY))
+        if tr > 0 {
+            p.addArc(tangent1End: CGPoint(x: r.maxX, y: r.minY),
+                     tangent2End: CGPoint(x: r.maxX, y: r.minY + tr), radius: tr)
+        }
+        p.addLine(to: CGPoint(x: r.maxX, y: r.maxY - br))
+        if br > 0 {
+            p.addArc(tangent1End: CGPoint(x: r.maxX, y: r.maxY),
+                     tangent2End: CGPoint(x: r.maxX - br, y: r.maxY), radius: br)
+        }
+        p.addLine(to: CGPoint(x: r.minX + bl, y: r.maxY))
+        if bl > 0 {
+            p.addArc(tangent1End: CGPoint(x: r.minX, y: r.maxY),
+                     tangent2End: CGPoint(x: r.minX, y: r.maxY - bl), radius: bl)
+        }
+        p.addLine(to: CGPoint(x: r.minX, y: r.minY + tl))
+        if tl > 0 {
+            p.addArc(tangent1End: CGPoint(x: r.minX, y: r.minY),
+                     tangent2End: CGPoint(x: r.minX + tl, y: r.minY), radius: tl)
+        }
+        p.closeSubpath()
+        return p
+    }
+
     private func updateOutlines() {
         needsDisplay = true // clip ruler depends on which clip is hovered
         noAnimation {
@@ -901,7 +997,7 @@ final class CanvasView: NSView {
             for item in items where selection.contains(item.id) && !inSelectedGroups.contains(item.id) {
                 let r = toScreen(item.visualFrame).insetBy(dx: -0.75, dy: -0.75)
                 let cr = min(objectCornerRadius + 0.75, r.width / 2, r.height / 2)
-                sel.addRoundedRect(in: r, cornerWidth: cr, cornerHeight: cr)
+                sel.addPath(roundedRectPath(r, radius: cr, mask: cornerMask(for: item)))
             }
             selectionOutline.path = sel
 
@@ -909,14 +1005,14 @@ final class CanvasView: NSView {
             for item in items where aiHighlightedIDs.contains(item.id) {
                 let r = toScreen(item.visualFrame).insetBy(dx: -1.5, dy: -1.5)
                 let cr = min(objectCornerRadius + 1.5, r.width / 2, r.height / 2)
-                aiPath.addRoundedRect(in: r, cornerWidth: cr, cornerHeight: cr)
+                aiPath.addPath(roundedRectPath(r, radius: cr, mask: cornerMask(for: item)))
             }
             aiHighlightOutline.path = aiPath
 
             if let id = hoveredID, !selection.contains(id), let item = item(with: id) {
                 let r = toScreen(item.visualFrame).insetBy(dx: -0.75, dy: -0.75)
                 let cr = min(objectCornerRadius + 0.75, r.width / 2, r.height / 2)
-                hoverOutline.path = CGPath(roundedRect: r, cornerWidth: cr, cornerHeight: cr, transform: nil)
+                hoverOutline.path = roundedRectPath(r, radius: cr, mask: cornerMask(for: item))
                 hoverOutline.isHidden = false
             } else {
                 hoverOutline.isHidden = true
@@ -1291,6 +1387,7 @@ final class CanvasView: NSView {
         guard ProjectSettings.shared.showSubtitles else {
             miniPlayer.setSubtitle(nil)
             previewPanel?.setSubtitle(nil)
+            fullscreenWindow?.setSubtitle(nil)
             return
         }
         let target: (CanvasItem, Double)?
@@ -1320,6 +1417,7 @@ final class CanvasView: NSView {
         }
         miniPlayer.setSubtitle(text)
         previewPanel?.setSubtitle(text)
+        fullscreenWindow?.setSubtitle(text)
     }
 
     // MARK: - Hover & mini player
@@ -1508,9 +1606,11 @@ final class CanvasView: NSView {
             return
         }
 
-        // Click on the pinned viewport: Play/Pause on the button, otherwise drag.
+        // Click on the pinned viewport: Fullscreen / Play/Pause on the buttons, otherwise drag.
         if miniPlayer.hitTest(screen: p) {
-            if miniPlayer.playPauseHitTest(screen: p) {
+            if miniPlayer.fullscreenHitTest(screen: p) {
+                toggleFullscreenPreview(nil)
+            } else if miniPlayer.playPauseHitTest(screen: p) {
                 togglePlayback()
             } else {
                 drag = .miniPlayer(offset: CGSize(
@@ -1778,6 +1878,8 @@ final class CanvasView: NSView {
             jumpToNextTimeline()
         case 35 where flags.intersection([.shift, .control, .option]).isEmpty: // P — floating preview
             if !event.isARepeat { togglePreview(nil) }
+        case 3 where flags.intersection([.shift, .control, .option]).isEmpty: // F — fullscreen preview
+            if !event.isARepeat { toggleFullscreenPreview(nil) }
         case 53: // esc: exit group editing (keeping it selected) or clear selection
             if let id = editingGroupID, let g = groups.first(where: { $0.id == id }) {
                 exitGroupEditing()
@@ -1867,6 +1969,9 @@ final class CanvasView: NSView {
 
     private func makePreviewPanel() -> PreviewPanel {
         let panel = PreviewPanel(player: miniPlayer.player)
+        panel.onRequestFullscreen = { [weak self] in
+            self?.showFullscreenPreview()
+        }
         NotificationCenter.default.addObserver(
             self, selector: #selector(previewWillClose),
             name: NSWindow.willCloseNotification, object: panel)
@@ -1875,7 +1980,64 @@ final class CanvasView: NSView {
     }
 
     @objc private func previewWillClose(_ note: Notification) {
+        guard !isFullscreenPreviewVisible else { return }
         miniPlayer.showsOverlay = true
+        if miniPlayer.isPlaying {
+            updatePlayheadLines()
+        } else {
+            updateHover()
+        }
+    }
+
+    // MARK: - Fullscreen preview
+
+    var isFullscreenPreviewVisible: Bool { fullscreenWindow?.isVisible == true }
+
+    @objc func toggleFullscreenPreview(_ sender: Any?) {
+        if isFullscreenPreviewVisible {
+            closeFullscreenPreview()
+        } else {
+            showFullscreenPreview()
+        }
+    }
+
+    func showFullscreenPreview() {
+        if isPreviewVisible {
+            restorePreviewAfterFullscreen = true
+            previewPanel?.orderOut(nil)
+        } else {
+            restorePreviewAfterFullscreen = false
+        }
+        miniPlayer.showsOverlay = false
+
+        let fs: FullscreenPreviewWindow
+        if let existing = fullscreenWindow {
+            fs = existing
+        } else {
+            fs = FullscreenPreviewWindow(player: miniPlayer.player)
+            fs.onTogglePlayback = { [weak self] in self?.togglePlayback() }
+            fs.onRequestExit = { [weak self] in self?.closeFullscreenPreview() }
+            fullscreenWindow = fs
+        }
+
+        fs.setPlaying(miniPlayer.isPlaying)
+        fs.present(on: window?.screen ?? NSScreen.main)
+        miniPlayer.syncPreview()
+        refreshActiveSubtitle()
+    }
+
+    func closeFullscreenPreview() {
+        fullscreenWindow?.orderOut(nil)
+        if restorePreviewAfterFullscreen {
+            restorePreviewAfterFullscreen = false
+            previewPanel?.orderFront(nil)
+            miniPlayer.showsOverlay = false
+            miniPlayer.syncPreview()
+        } else {
+            miniPlayer.showsOverlay = true
+        }
+        window?.makeKeyAndOrderFront(nil)
+        window?.makeFirstResponder(self)
         if miniPlayer.isPlaying {
             updatePlayheadLines()
         } else {
@@ -2930,6 +3092,9 @@ final class CanvasView: NSView {
             noAnimation { updateOverlay() }
             add("Export…", #selector(exportTimeline(_:)), item)
             add("Export FCPXML…", #selector(exportFCPXML(_:)), item)
+            menu.addItem(.separator())
+            add("Transcribe All Clips", #selector(transcribeTimelineClips(_:)), item)
+            menu.addItem(.separator())
             add("Rename", #selector(renameTimeline(_:)), item)
             menu.addItem(.separator())
             add("Delete", #selector(delete(_:)), item)
@@ -2975,21 +3140,60 @@ final class CanvasView: NSView {
         return menu
     }
 
+    func finishTranscriptionProgress(on targets: [CanvasItem], succeeded: Bool) {
+        guard !targets.isEmpty else { return }
+        if succeeded {
+            for item in targets {
+                item.transcriptionProgress = 1.0
+            }
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                for item in targets {
+                    if let p = item.transcriptionProgress, p >= 0.99 {
+                        item.transcriptionProgress = nil
+                    }
+                }
+            }
+        } else {
+            for item in targets {
+                item.transcriptionProgress = nil
+            }
+        }
+    }
+
     @objc func transcribeMenuClip(_ sender: Any?) {
         guard let clip = targetItem(sender), !clip.isTimeline, clip.state == .ready else { return }
         let start = clip.sourceStart
         let dur = clip.duration
         let url = clip.url
-        Task { @MainActor [weak self] in
+        let epoch = projectEpoch
+        let taskID = UUID()
+        clip.transcriptionProgress = 0.05
+        let task = Task { @MainActor [weak self] in
+            defer { self?.activeUITranscriptionTasks.removeValue(forKey: taskID) }
             guard let self else { return }
             do {
-                let out = try await WhisperModelManager.shared.transcribe(url: url, start: start, duration: dur)
+                let out = try await WhisperModelManager.shared.transcribe(
+                    url: url,
+                    start: start,
+                    duration: dur,
+                    onProgress: { [weak self, weak weakClip = clip] p in
+                        Task { @MainActor in
+                            guard let self, self.projectEpoch == epoch else { return }
+                            weakClip?.transcriptionProgress = p
+                        }
+                    }
+                )
+                guard !Task.isCancelled, self.projectEpoch == epoch, self.item(with: clip.id) != nil else { return }
                 let before = self.snapshot()
                 self.applySubtitles(out.segments, to: clip, matchingURL: nil)
                 if before != self.snapshot() {
                     self.recordUndo(before, name: "Transcribe")
                 }
+                self.finishTranscriptionProgress(on: [clip], succeeded: true)
             } catch {
+                guard !Task.isCancelled, self.projectEpoch == epoch else { return }
+                self.finishTranscriptionProgress(on: [clip], succeeded: false)
                 if let window = self.window {
                     let alert = NSAlert()
                     alert.alertStyle = .warning
@@ -2999,6 +3203,73 @@ final class CanvasView: NSView {
                 }
             }
         }
+        activeUITranscriptionTasks[taskID] = task
+    }
+
+    @objc func transcribeTimelineClips(_ sender: Any?) {
+        guard let block = targetBlock(sender) else { return }
+        let clips = attachedClips(to: block)
+            .filter { $0.state == .ready && ($0.audibleRange != nil || $0.isAudio) }
+            .sorted { ($0.frame.minX, $0.frame.minY) < ($1.frame.minX, $1.frame.minY) }
+        guard !clips.isEmpty else { return }
+
+        let epoch = projectEpoch
+        let taskID = UUID()
+        let task = Task { @MainActor [weak self] in
+            defer { self?.activeUITranscriptionTasks.removeValue(forKey: taskID) }
+            guard let self else { return }
+            let before = self.snapshot()
+            block.transcriptionProgress = 0.02
+            var anySucceeded = false
+            var lastError: Error? = nil
+
+            for (idx, clip) in clips.enumerated() {
+                guard !Task.isCancelled, self.projectEpoch == epoch else { return }
+                guard self.item(with: clip.id) != nil else { continue }
+                clip.transcriptionProgress = 0.05
+                do {
+                    let out = try await WhisperModelManager.shared.transcribe(
+                        url: clip.url,
+                        start: clip.sourceStart,
+                        duration: clip.duration,
+                        onProgress: { [weak self, weak weakClip = clip, weak weakBlock = block] p in
+                            Task { @MainActor in
+                                guard let self, self.projectEpoch == epoch else { return }
+                                weakClip?.transcriptionProgress = p
+                                weakBlock?.transcriptionProgress = max(0.02, min(0.99, (Double(idx) + p) / Double(clips.count)))
+                            }
+                        }
+                    )
+                    guard !Task.isCancelled, self.projectEpoch == epoch else { return }
+                    self.applySubtitles(out.segments, to: clip, matchingURL: nil)
+                    anySucceeded = true
+                    self.finishTranscriptionProgress(on: [clip], succeeded: true)
+                } catch {
+                    guard !Task.isCancelled, self.projectEpoch == epoch else { return }
+                    self.finishTranscriptionProgress(on: [clip], succeeded: false)
+                    lastError = error
+                    let msg = ((error as? MCPError)?.message ?? error.localizedDescription).lowercased()
+                    if msg.contains("is not downloaded yet") {
+                        break
+                    }
+                }
+            }
+
+            guard !Task.isCancelled, self.projectEpoch == epoch else { return }
+            if anySucceeded && before != self.snapshot() {
+                self.recordUndo(before, name: "Transcribe Timeline")
+            }
+            self.finishTranscriptionProgress(on: [block], succeeded: anySucceeded && lastError == nil)
+
+            if let err = lastError, let window = self.window {
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = "Failed to Transcribe Timeline Clips"
+                alert.informativeText = (err as? MCPError)?.message ?? err.localizedDescription
+                alert.beginSheetModal(for: window, completionHandler: nil)
+            }
+        }
+        activeUITranscriptionTasks[taskID] = task
     }
 
     func applySubtitles(_ segments: [TranscriptSegment], to clip: CanvasItem?, matchingURL url: URL?) {
@@ -3017,6 +3288,7 @@ final class CanvasView: NSView {
         guard !selection.isEmpty else { return }
         recordUndo(snapshot(), name: "Delete")
         for item in items where selection.contains(item.id) {
+            item.cancelFilmstrip()
             item.layer.removeFromSuperlayer()
             labels.removeValue(forKey: item.id)?.removeFromSuperlayer()
             miniPlayer.detach(itemID: item.id)
@@ -3040,14 +3312,55 @@ final class CanvasView: NSView {
 
     /// Tear down all canvas content without adding a default timeline block.
     func resetCanvasForProjectLoad() {
+        projectEpoch &+= 1
+        for task in activeUITranscriptionTasks.values {
+            task.cancel()
+        }
+        activeUITranscriptionTasks.removeAll()
+
+        stopCameraAnimation()
+        infoPopover?.close()
+        infoPopover = nil
+        if isFullscreenPreviewVisible {
+            closeFullscreenPreview()
+        }
+        drag = .none
+        dragSnapshot = nil
+        endRename(commit: false)
+
         stopPlayback()
         warmSequenceTask?.cancel()
         warmSequenceTask = nil
-        cachedSequence = nil
+        WaveformCache.shared.cancelPending()
+
+        var avGarbage: [AnyObject] = []
+        if let seq = cachedSequence {
+            avGarbage.append(seq.result.playerItem)
+            avGarbage.append(seq.result.asset)
+            cachedSequence = nil
+        }
+
         miniPlayer.detachAll()
-        endRename(commit: false)
+        previewPanel?.show(name: nil, time: 0, duration: 0)
+        fullscreenWindow?.show(name: nil, time: 0, duration: 0)
+
+        var seenItems: Set<ObjectIdentifier> = []
+        var uniqueItems: [CanvasItem] = []
+        for item in items {
+            if seenItems.insert(ObjectIdentifier(item)).inserted {
+                uniqueItems.append(item)
+            }
+        }
+        for item in registry.values {
+            if seenItems.insert(ObjectIdentifier(item)).inserted {
+                uniqueItems.append(item)
+            }
+        }
+
         noAnimation {
-            for item in items { item.layer.removeFromSuperlayer() }
+            for item in uniqueItems {
+                avGarbage.append(contentsOf: item.prepareForTeardown())
+            }
             worldLayer.sublayers?.forEach { $0.removeFromSuperlayer() }
             for label in labels.values { label.removeFromSuperlayer() }
             for header in groupHeaders.values { header.layer.removeFromSuperlayer() }
@@ -3066,6 +3379,11 @@ final class CanvasView: NSView {
         playhead = nil
         clearAIHighlights()
         refreshActiveSubtitle(item: nil, localTime: 0)
+
+        // Drop undo snapshots while `avGarbage` still holds strong references to AVURLAssets,
+        // then cancel and release all AVFoundation handles off the main thread.
+        window?.undoManager?.removeAllActions()
+        releaseAVHandlesOffMain(avGarbage)
     }
 
     @objc func newProject(_ sender: Any?) {
@@ -3083,6 +3401,36 @@ final class CanvasView: NSView {
         applyCamera()
         noAnimation { updateOverlay() }
         updateHover()
+    }
+
+    @objc func openProject(_ sender: Any?) {
+        guard let window else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        if let ext = UTType(filenameExtension: "cutboard") {
+            panel.allowedContentTypes = [ext]
+        } else {
+            panel.allowedContentTypes = [.json]
+        }
+        panel.beginSheetModal(for: window) { [weak self] response in
+            guard response == .OK, let url = panel.url else { return }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                do {
+                    _ = try await self.loadProjectHeadless(from: url)
+                } catch {
+                    if let win = self.window {
+                        let alert = NSAlert()
+                        alert.alertStyle = .warning
+                        alert.messageText = "Failed to Open Project"
+                        alert.informativeText = (error as? MCPError)?.message ?? error.localizedDescription
+                        alert.beginSheetModal(for: win, completionHandler: nil)
+                    }
+                }
+            }
+        }
     }
 
     @objc func saveProject(_ sender: Any?) {
@@ -3177,11 +3525,13 @@ final class CanvasView: NSView {
         guard activeTransaction == nil else {
             throw MCPError(message: "Cannot open a project while a transaction is active. Commit or roll back the transaction first.")
         }
-        guard FileManager.default.fileExists(atPath: url.path) else {
-            throw MCPError(message: "Project file not found: \(url.path)")
-        }
-        let data = try Data(contentsOf: url)
-        let project = try JSONDecoder().decode(CutboardProjectFile.self, from: data)
+        let project: CutboardProjectFile = try await Task.detached(priority: .userInitiated) {
+            guard FileManager.default.fileExists(atPath: url.path) else {
+                throw MCPError(message: "Project file not found: \(url.path)")
+            }
+            let data = try Data(contentsOf: url)
+            return try JSONDecoder().decode(CutboardProjectFile.self, from: data)
+        }.value
 
         resetCanvasForProjectLoad()
 
@@ -3195,6 +3545,21 @@ final class CanvasView: NSView {
         if let cf = project.audioCrossfadeFrames {
             ProjectSettings.shared.audioCrossfadeFrames = cf
         }
+
+        let mediaPaths = Set(project.items.compactMap { s -> String? in
+            guard s.kind == "video" || s.kind == "audio",
+                  let path = s.urlPath, !path.isEmpty else { return nil }
+            return path
+        })
+        let existingPaths: Set<String> = await Task.detached(priority: .userInitiated) {
+            let fm = FileManager.default
+            var found: Set<String> = []
+            found.reserveCapacity(mediaPaths.count)
+            for path in mediaPaths where fm.fileExists(atPath: path) {
+                found.insert(path)
+            }
+            return found
+        }.value
 
         var missingFiles: [String] = []
         var missingSeen: Set<String> = []
@@ -3223,7 +3588,7 @@ final class CanvasView: NSView {
             case "video", "audio":
                 let mediaPath = s.urlPath ?? ""
                 let mediaURL = URL(fileURLWithPath: mediaPath)
-                let exists = !mediaPath.isEmpty && FileManager.default.fileExists(atPath: mediaPath)
+                let exists = !mediaPath.isEmpty && existingPaths.contains(mediaPath)
                 if !exists, !mediaPath.isEmpty, missingSeen.insert(mediaPath).inserted {
                     missingFiles.append(mediaPath)
                 }
@@ -3358,7 +3723,7 @@ final class CanvasView: NSView {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.layoutSubtreeIfNeeded()
-                self.importFCPXMLInteractive(url, at: self.toWorld(self.viewCenter))
+                self.importFCPXMLsInteractive([url], at: nil, focusOnSuccess: true)
             }
         }
     }
@@ -3387,10 +3752,7 @@ final class CanvasView: NSView {
         layoutSubtreeIfNeeded()
         let center = toWorld(viewCenter)
         if !videos.isEmpty { addVideos(videos, at: center) }
-        for (i, xmlURL) in fcpxml.enumerated() {
-            let anchor = CGPoint(x: center.x, y: center.y + CGFloat(i) * Timeline.defaultClipHeight * 4)
-            importFCPXMLInteractive(xmlURL, at: anchor)
-        }
+        if !fcpxml.isEmpty { importFCPXMLsInteractive(fcpxml, at: nil, focusOnSuccess: true) }
     }
 
     // MARK: - Items
@@ -3683,10 +4045,7 @@ final class CanvasView: NSView {
         let fcpxml = urls.filter(isFCPXML)
         let videos = urls.filter(isVideo)
         if !videos.isEmpty { addVideos(videos, at: world) }
-        for (i, xmlURL) in fcpxml.enumerated() {
-            let anchor = CGPoint(x: world.x, y: world.y + CGFloat(i) * Timeline.defaultClipHeight * 4)
-            importFCPXMLInteractive(xmlURL, at: anchor)
-        }
+        if !fcpxml.isEmpty { importFCPXMLsInteractive(fcpxml, at: world, focusOnSuccess: false) }
         window?.makeKeyAndOrderFront(nil)
         return true
     }
@@ -3736,6 +4095,10 @@ extension CanvasView: NSMenuItemValidation {
         case #selector(showClipInfo(_:)): return targetItem(menuItem).map { !$0.isTimeline } ?? false
         case #selector(exportTimeline(_:)): return targetBlock(menuItem) != nil
         case #selector(exportFCPXML(_:)): return targetBlock(menuItem) != nil
+        case #selector(transcribeTimelineClips(_:)):
+            return targetBlock(menuItem).map {
+                attachedClips(to: $0).contains { $0.state == .ready && ($0.audibleRange != nil || $0.isAudio) }
+            } ?? false
         case #selector(groupSelection(_:)): return !selection.isEmpty
         case #selector(detachAudio(_:)):
             return targetItem(menuItem).map { $0.kind == .video && $0.audibleRange != nil } ?? false
@@ -3743,6 +4106,9 @@ extension CanvasView: NSMenuItemValidation {
         case #selector(ungroupSelection(_:)): return groups.contains { !$0.members.isDisjoint(with: selection) }
         case #selector(togglePreview(_:)):
             menuItem.state = isPreviewVisible ? .on : .off
+            return true
+        case #selector(toggleFullscreenPreview(_:)):
+            menuItem.state = isFullscreenPreviewVisible ? .on : .off
             return true
         default: return true
         }

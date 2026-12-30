@@ -1,0 +1,4 @@
+module CTinyASR {
+    header "cutboard_tinyasr_bridge.h"
+    export *
+}

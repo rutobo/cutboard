@@ -22,7 +22,7 @@ Never edit blind. Inspect frames and speech before choosing cut points:
 
 - **See frames:** call `render_contact_sheet` (pass a clip `id` or local `path`; supports `frame_count` up to 24, `tile_width`, `columns`, `start`/`duration`, or explicit `timestamps`). Open the returned JPEG (`output_path`) with an image-reading tool to judge framing, focus, lighting, and motion.
 - **Detect visual cuts:** call `detect_scenes` to find shot boundaries and avoid black, blurry, or shaky transitions.
-- **Hear speech:** call `transcribe_clip` (set `word_timestamps: true`, and pass `language` explicitly when known — e.g. `"ru"` or `"en"` — to prevent auto-detect misfires on quiet openings). Query existing transcripts with `get_transcript` and `search_transcript`.
+- **Hear speech:** call `transcribe_clip` (set `word_timestamps: true`, and pass `language` explicitly when known — e.g. `"ru"` or `"en"` — to prevent auto-detect misfires on quiet openings). Choose `engine: "tinyasr"` for fast (~150× RT) bulk indexing of clean speech (optionally passing `context` with proper nouns or jargon to bias recognition) or `engine: "whisperkit"` for noisy footage and surgical word-boundary cuts. Query existing transcripts with `get_transcript` and `search_transcript`.
 - **Analyze audio levels & silences:** call `analyze_audio` to locate silence spans and speech energy without cutting mid-word (leave ~40–80ms breath padding around words).
 
 ## 3. Non-Destructive Editing & Transactional Undo Discipline

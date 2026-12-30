@@ -96,6 +96,9 @@ Drag the top or bottom edge (`↕` cursor) to resize clip height. Snaps to the d
   - Drag from anywhere to move, resize freely — aspect ratio always matches the active clip.
   - While open, the hover mini-player is hidden.
   - Window position and size are remembered.
+- **Fullscreen Preview:** toggle with **`F`**, `⇧⌘F`, **View → Fullscreen Preview**, or the expand button in the bottom-right corner of the pinned or floating preview viewport.
+  - Opens an instant, borderless Cinema Fullscreen view with auto-hiding playback controls, timecode, progress bar, and centered subtitles.
+  - Press `Space` to play/pause; press `Esc`, `F`, `⇧⌘F`, click the bottom-right exit button, or double-click the video to exit.
 - **Timeline Transcript Panel:** toggle with the quote button in the title bar, `⇧⌘T`, **View → Timeline Transcript**, or MCP `toggle_transcript_panel`.
   - Displays the assembled timeline's spoken transcript in chronological order with timeline timecodes, layer tags, clip names, and marker flags.
   - Includes a timeline switcher, live search filter, and **Copy** button; click any line to jump the playhead and camera directly to that moment on the canvas.
@@ -157,7 +160,8 @@ Exit group editing with `Esc` or by clicking outside the group.
 
 ## Context Menu (Right-Click)
 
-- **On a clip:** Copy, Paste After Clip, Clip Info, Detach/Merge Audio, Group/Ungroup, Edit Group, Delete.
+- **On a Timeline block:** Export…, Export FCPXML…, Transcribe All Clips, Rename, Delete.
+- **On a clip:** Copy, Paste After Clip, Get Info, Transcribe Clip, Detach/Merge Audio, Group/Ungroup, Edit Group, Delete.
 - **On empty canvas:** Paste (at click point), Add Timeline, Group Selected.
 
 **Clip Info (`⌘⌥I`):** resolution, frame rate, codec, bitrate, audio info, capture date, file dates, size, and path.
@@ -199,7 +203,7 @@ AI agents do not need to compute pixel coordinates (`1 second = 16 world units`)
 | **Audio, Groups, Markers & Notes** | `detach_audio`, `merge_audio`, `set_clip_audio` (per-clip `gain_db`, `fade_in_seconds`, `fade_out_seconds`), `group_items`, `ungroup_items`, `set_group_color` (color, name, and zone note), `add_marker`, `remove_marker`, `list_markers`, `set_clip_note` |
 | **Transactional Undo** | `begin_transaction`, `commit_transaction`, `rollback_transaction`, `batch` (atomic rollback on error by default), `undo`, `redo` |
 | **Project Checkpoints & UI Panels** | `save_project`, `open_project`, `toggle_transcript_panel` |
-| **Vision, Speech & Media Analysis** | `render_contact_sheet` (full overview, zoomed `start`/`duration` window, or frame-exact `timestamps` in `source`/`clip` space), `transcribe_clip` (with `word_timestamps` saved in project), `get_transcript` (read cached per-clip, per-timeline, or canvas-wide transcript index), `search_transcript` (text/regex search returning word-level & timeline timestamps), `analyze_audio` (native speech/silence intervals, dBFS stats, envelope, beats/BPM), `detect_scenes` (native shot boundaries + black/blur/shake defect detection), `list_whisper_models`, `download_whisper_model` |
+| **Vision, Speech & Media Analysis** | `render_contact_sheet` (full overview, zoomed `start`/`duration` window, or frame-exact `timestamps` in `source`/`clip` space), `transcribe_clip` (supports both `whisperkit` and fast `tinyasr` engines, optional `context` biasing glossary, and `word_timestamps` saved in project), `get_transcript` (read cached per-clip, per-timeline, or canvas-wide transcript index), `search_transcript` (text/regex search returning word-level & timeline timestamps), `analyze_audio` (native speech/silence intervals, dBFS stats, envelope, beats/BPM), `detect_scenes` (native shot boundaries + black/blur/shake defect detection), `list_whisper_models` (lists both WhisperKit CoreML models and TinyASR language packs), `download_whisper_model` (downloads WhisperKit models or `tinyasr:<pack>` packs) |
 | **Pre-Handoff QA & Timeline Vision** | `validate_timeline` (automated checks for flash gaps, black gaps, sliver clips, same-layer overlaps, pre-origin clips, and mid-word speech cuts), `render_timeline_sheet` (composed multi-layer timeline contact sheet with layer/gap badges), `inspect_cuts` (side-by-side `OUT \| IN` frame-pair contact sheet for every visible cut with pagination) |
 | **Settings & Export** | `set_project_settings` (frame rate, clip names, subtitles, `audio_crossfade_frames`), `export_timeline` (MP4), `export_fcpxml` (FCPXML v1.10) |
 
@@ -217,12 +221,13 @@ AI agents do not need to compute pixel coordinates (`1 second = 16 world units`)
 
 - **Hide clip names:** hides filenames below clips (enabled by default; group names stay visible).
 - **Project frame rate:** `23.976`, `24`, `25`, `29.97`, `30`, `50`, `59.94`, `60` fps. Controls frame stepping, trimming quantization, timecodes, and ruler ticks.
-- **WhisperKit models & language:** download and select local CoreML models and default transcription language.
+- **Speech Recognition engine, models & language:** choose between **WhisperKit (CoreML — Precision)** for maximum accuracy on noisy audio and exact word boundaries, or **TinyASR (CPU — Fast, ~32 MB)** for ~100–190× realtime on-device indexing across compact language packs (`en-ru-uk`, `en-es-it-pt`, `fr-de`, `zh`, `ja`, etc.). Download/delete models and pick the default transcription language.
 
 ## Keyboard Shortcuts
 
 | Shortcut | Action |
 |---|---|
+| `⌘N` / `⌘O` / `⌘S` | New / Open / Save Project |
 | `⌘Z` / `⇧⌘Z` | Undo / Redo |
 | `⌘I` | Import video or audio |
 | `T` | Jump to Timeline block (cycles through blocks) |
@@ -237,6 +242,7 @@ AI agents do not need to compute pixel coordinates (`1 second = 16 world units`)
 | `⌘⌥I` | Clip info |
 | `Space` | Play / Stop (tap); Pan canvas (hold + drag) |
 | `P` / `⇧⌘P` | Toggle floating preview |
+| `F` / `⇧⌘F` | Toggle fullscreen preview (`Esc` to exit) |
 | `⇧⌘T` | Toggle Timeline Transcript panel |
 | `⌘=` / `⌘−` / `+` / `−` | Zoom in / out |
 | `⌘0`, `Shift+0` | Zoom to 100% |

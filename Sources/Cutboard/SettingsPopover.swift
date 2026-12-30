@@ -7,7 +7,8 @@ final class SettingsViewController: NSViewController {
     private let hideNamesCheckbox = NSButton(checkboxWithTitle: "Hide clip names", target: nil, action: nil)
     private let showSubtitlesCheckbox = NSButton(checkboxWithTitle: "Show subtitles on video", target: nil, action: nil)
 
-    // Whisper section
+    // Speech recognition section
+    private let enginePopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private let whisperPopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private let whisperLanguagePopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private let whisperActionButton = NSButton(title: "Download", target: nil, action: nil)
@@ -38,8 +39,17 @@ final class SettingsViewController: NSViewController {
         separator.boxType = .separator
         separator.translatesAutoresizingMaskIntoConstraints = false
 
-        let whisperTitle = NSTextField(labelWithString: "Speech Recognition (Whisper)")
+        let whisperTitle = NSTextField(labelWithString: "Speech Recognition")
         whisperTitle.font = .systemFont(ofSize: 13, weight: .semibold)
+
+        let engineLabel = NSTextField(labelWithString: "Engine")
+        enginePopup.addItems(withTitles: SpeechEngine.allCases.map(\.title))
+        enginePopup.target = self
+        enginePopup.action = #selector(engineChanged)
+
+        let engineRow = NSStackView(views: [engineLabel, enginePopup])
+        engineRow.orientation = .horizontal
+        engineRow.spacing = 12
 
         whisperPopup.target = self
         whisperPopup.action = #selector(whisperModelChanged)
@@ -78,7 +88,7 @@ final class SettingsViewController: NSViewController {
         let stack = NSStackView(views: [
             title, row, hideNamesCheckbox, showSubtitlesCheckbox,
             separator,
-            whisperTitle, whisperRow, langRow, whisperProgress, whisperStatusLabel,
+            whisperTitle, engineRow, whisperRow, langRow, whisperProgress, whisperStatusLabel,
         ])
         stack.orientation = .vertical
         stack.alignment = .leading
@@ -116,20 +126,28 @@ final class SettingsViewController: NSViewController {
     private func syncWhisperUI() {
         let mgr = WhisperModelManager.shared
         let selected = mgr.selectedSpec
+        let engineModels = WhisperModelSpec.models(for: mgr.selectedEngine)
+
+        if let engineIdx = SpeechEngine.allCases.firstIndex(of: mgr.selectedEngine) {
+            enginePopup.selectItem(at: engineIdx)
+        }
 
         whisperPopup.removeAllItems()
-        for spec in WhisperModelSpec.all {
+        for spec in engineModels {
             let mark = mgr.isDownloaded(spec.id) ? "✓ " : ""
             whisperPopup.addItem(withTitle: "\(mark)\(spec.title) (\(spec.sizeLabel))")
         }
-        if let idx = WhisperModelSpec.all.firstIndex(of: selected) {
+        if let idx = engineModels.firstIndex(of: selected) {
             whisperPopup.selectItem(at: idx)
+        } else if !engineModels.isEmpty {
+            whisperPopup.selectItem(at: 0)
         }
         if let langIdx = WhisperLanguage.all.firstIndex(of: mgr.selectedLanguage) {
             whisperLanguagePopup.selectItem(at: langIdx)
         }
 
         let isBusy = mgr.downloadingModelID != nil
+        enginePopup.isEnabled = !isBusy
         whisperPopup.isEnabled = !isBusy
 
         if let activeDownload = mgr.downloadingModelID {
@@ -171,10 +189,18 @@ final class SettingsViewController: NSViewController {
         ProjectSettings.shared.frameRate = FrameRate.all[i]
     }
 
+    @objc private func engineChanged() {
+        let i = enginePopup.indexOfSelectedItem
+        guard SpeechEngine.allCases.indices.contains(i) else { return }
+        WhisperModelManager.shared.selectedEngine = SpeechEngine.allCases[i]
+        syncWhisperUI()
+    }
+
     @objc private func whisperModelChanged() {
+        let specs = WhisperModelSpec.models(for: WhisperModelManager.shared.selectedEngine)
         let i = whisperPopup.indexOfSelectedItem
-        guard WhisperModelSpec.all.indices.contains(i) else { return }
-        WhisperModelManager.shared.selectedModelID = WhisperModelSpec.all[i].id
+        guard specs.indices.contains(i) else { return }
+        WhisperModelManager.shared.selectedModelID = specs[i].id
     }
 
     @objc private func whisperLanguageChanged() {

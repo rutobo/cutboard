@@ -8,12 +8,27 @@ let package = Package(
         .package(url: "https://github.com/argmaxinc/WhisperKit.git", from: "0.9.0")
     ],
     targets: [
+        .target(
+            name: "CTinyASR",
+            path: "Sources/CTinyASR",
+            publicHeadersPath: "include"
+        ),
         .executableTarget(
             name: "Cutboard",
             dependencies: [
+                "CTinyASR",
                 .product(name: "WhisperKit", package: "WhisperKit")
             ],
-            path: "Sources/Cutboard"
+            path: "Sources/Cutboard",
+            linkerSettings: [
+                .unsafeFlags([
+                    "-LVendor/TinyASR",
+                    "-ltinyasr",
+                    "-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks",
+                    "-Xlinker", "-rpath", "-Xlinker", "Vendor/TinyASR",
+                    "-Xlinker", "-rpath", "-Xlinker", "@loader_path/../../../Vendor/TinyASR",
+                ])
+            ]
         )
     ]
 )

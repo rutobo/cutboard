@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import WhisperKit
 
@@ -5,14 +6,45 @@ extension Notification.Name {
     static let whisperModelsDidChange = Notification.Name("CutboardWhisperModelsDidChange")
 }
 
-/// Description of an available CoreML WhisperKit model that the user can download.
+/// Built-in speech-to-text backend selection.
+enum SpeechEngine: String, CaseIterable, Codable {
+    case whisperkit = "whisperkit"
+    case tinyasr = "tinyasr"
+
+    var title: String {
+        switch self {
+        case .whisperkit: return "WhisperKit (CoreML — Precision)"
+        case .tinyasr: return "TinyASR (CPU — Fast, ~32 MB)"
+        }
+    }
+}
+
+/// Description of an available speech recognition model/pack that the user can download.
 struct WhisperModelSpec: Equatable, Hashable {
     let id: String
     let title: String
     let sizeLabel: String
     let note: String
+    let engine: SpeechEngine
+    let languages: [String]?
 
-    static let all: [WhisperModelSpec] = [
+    init(
+        id: String,
+        title: String,
+        sizeLabel: String,
+        note: String,
+        engine: SpeechEngine = .whisperkit,
+        languages: [String]? = nil
+    ) {
+        self.id = id
+        self.title = title
+        self.sizeLabel = sizeLabel
+        self.note = note
+        self.engine = engine
+        self.languages = languages
+    }
+
+    static let whisperModels: [WhisperModelSpec] = [
         WhisperModelSpec(
             id: "openai_whisper-tiny",
             title: "Tiny",
@@ -51,7 +83,133 @@ struct WhisperModelSpec: Equatable, Hashable {
         ),
     ]
 
-    static let defaultModel = all[3]
+    static let tinyASRModels: [WhisperModelSpec] = [
+        WhisperModelSpec(
+            id: "tinyasr:en-ru-uk",
+            title: "EN / RU / UK",
+            sizeLabel: "~32 MB",
+            note: "Fast CPU (~150× RT) · English, Russian, Ukrainian",
+            engine: .tinyasr,
+            languages: ["en", "ru", "uk"]
+        ),
+        WhisperModelSpec(
+            id: "tinyasr:en-es-it-pt",
+            title: "EN / ES / IT / PT",
+            sizeLabel: "~31 MB",
+            note: "Fast CPU (~150× RT) · English, Spanish, Italian, Portuguese",
+            engine: .tinyasr,
+            languages: ["en", "es", "it", "pt"]
+        ),
+        WhisperModelSpec(
+            id: "tinyasr:fr-de",
+            title: "FR / DE",
+            sizeLabel: "~31 MB",
+            note: "Fast CPU (~150× RT) · French, German",
+            engine: .tinyasr,
+            languages: ["fr", "de"]
+        ),
+        WhisperModelSpec(
+            id: "tinyasr:kk-ky",
+            title: "KK / KY",
+            sizeLabel: "~36 MB",
+            note: "Fast CPU (~150× RT) · Kazakh, Kyrgyz",
+            engine: .tinyasr,
+            languages: ["kk", "ky"]
+        ),
+        WhisperModelSpec(
+            id: "tinyasr:zh",
+            title: "Chinese (ZH)",
+            sizeLabel: "~36 MB",
+            note: "Fast CPU (~150× RT) · Mandarin Chinese",
+            engine: .tinyasr,
+            languages: ["zh"]
+        ),
+        WhisperModelSpec(
+            id: "tinyasr:ja",
+            title: "Japanese (JA)",
+            sizeLabel: "~37 MB",
+            note: "Fast CPU (~150× RT) · Japanese",
+            engine: .tinyasr,
+            languages: ["ja"]
+        ),
+        WhisperModelSpec(
+            id: "tinyasr:ko",
+            title: "Korean (KO)",
+            sizeLabel: "~36 MB",
+            note: "Fast CPU (~150× RT) · Korean",
+            engine: .tinyasr,
+            languages: ["ko"]
+        ),
+        WhisperModelSpec(
+            id: "tinyasr:th-lo",
+            title: "TH / LO",
+            sizeLabel: "~35 MB",
+            note: "Fast CPU (~150× RT) · Thai, Lao",
+            engine: .tinyasr,
+            languages: ["th", "lo"]
+        ),
+        WhisperModelSpec(
+            id: "tinyasr:pl-cs-sk",
+            title: "PL / CS / SK",
+            sizeLabel: "~30 MB",
+            note: "Fast CPU (~150× RT) · Polish, Czech, Slovak",
+            engine: .tinyasr,
+            languages: ["pl", "cs", "sk"]
+        ),
+        WhisperModelSpec(
+            id: "tinyasr:tr-az",
+            title: "TR / AZ",
+            sizeLabel: "~30 MB",
+            note: "Fast CPU (~150× RT) · Turkish, Azerbaijani",
+            engine: .tinyasr,
+            languages: ["tr", "az"]
+        ),
+        WhisperModelSpec(
+            id: "tinyasr:nl-sv-no-da-is-af",
+            title: "NL / SV / NO / DA",
+            sizeLabel: "~37 MB",
+            note: "Fast CPU (~150× RT) · Dutch & Nordic",
+            engine: .tinyasr,
+            languages: ["nl", "sv", "no", "da", "is", "af"]
+        ),
+        WhisperModelSpec(
+            id: "tinyasr:ar",
+            title: "Arabic (AR)",
+            sizeLabel: "~30 MB",
+            note: "Fast CPU (~150× RT) · Arabic",
+            engine: .tinyasr,
+            languages: ["ar"]
+        ),
+        WhisperModelSpec(
+            id: "tinyasr:hi-mr-ur",
+            title: "HI / MR / UR",
+            sizeLabel: "~30 MB",
+            note: "Fast CPU (~150× RT) · Hindi, Marathi, Urdu",
+            engine: .tinyasr,
+            languages: ["hi", "mr", "ur"]
+        ),
+        WhisperModelSpec(
+            id: "tinyasr:vi",
+            title: "Vietnamese (VI)",
+            sizeLabel: "~35 MB",
+            note: "Fast CPU (~150× RT) · Vietnamese",
+            engine: .tinyasr,
+            languages: ["vi"]
+        ),
+    ]
+
+    static let all: [WhisperModelSpec] = whisperModels + tinyASRModels
+    static let defaultWhisperModel = whisperModels[3]
+    static let defaultTinyASRModel = tinyASRModels[0]
+    static let defaultModel = defaultWhisperModel
+
+    static func models(for engine: SpeechEngine) -> [WhisperModelSpec] {
+        engine == .tinyasr ? tinyASRModels : whisperModels
+    }
+
+    static func engine(for modelID: String) -> SpeechEngine {
+        modelID.hasPrefix("tinyasr:") ? .tinyasr : .whisperkit
+    }
 }
 
 /// Default speech recognition language in Whisper settings.
@@ -104,25 +262,67 @@ struct TranscriptOutput: Codable {
     let segments: [TranscriptSegment]
 }
 
-/// Manager for local WhisperKit models and the native transcription engine.
+/// Manager for local speech recognition models (WhisperKit CoreML and TinyASR CPU) and native transcription.
 /// Model weights are stored outside `Cutboard.app` in `~/Library/Application Support/Cutboard/Models/`.
 @MainActor
 final class WhisperModelManager {
     static let shared = WhisperModelManager()
 
-    private let selectedKey = "whisperSelectedModelID"
+    private let engineKey = "speechSelectedEngine"
+    private let selectedWhisperKey = "whisperSelectedModelID"
+    private let selectedTinyASRKey = "tinyasrSelectedModelID"
     private let languageKey = "whisperSelectedLanguage"
 
-    /// Currently selected model.
-    var selectedModelID: String {
+    /// Currently active speech recognition engine.
+    var selectedEngine: SpeechEngine {
         didSet {
-            guard selectedModelID != oldValue else { return }
-            UserDefaults.standard.set(selectedModelID, forKey: selectedKey)
-            if loadedModelID != selectedModelID {
+            guard selectedEngine != oldValue else { return }
+            UserDefaults.standard.set(selectedEngine.rawValue, forKey: engineKey)
+            NotificationCenter.default.post(name: .whisperModelsDidChange, object: self)
+        }
+    }
+
+    /// Selected WhisperKit CoreML model ID.
+    var selectedWhisperModelID: String {
+        didSet {
+            guard selectedWhisperModelID != oldValue else { return }
+            UserDefaults.standard.set(selectedWhisperModelID, forKey: selectedWhisperKey)
+            if loadedModelID != selectedWhisperModelID {
                 loadedPipe = nil
                 loadedModelID = nil
             }
             NotificationCenter.default.post(name: .whisperModelsDidChange, object: self)
+        }
+    }
+
+    /// Selected TinyASR pack model ID (e.g. `"tinyasr:en-ru-uk"`).
+    var selectedTinyASRModelID: String {
+        didSet {
+            guard selectedTinyASRModelID != oldValue else { return }
+            UserDefaults.standard.set(selectedTinyASRModelID, forKey: selectedTinyASRKey)
+            NotificationCenter.default.post(name: .whisperModelsDidChange, object: self)
+        }
+    }
+
+    /// Currently selected model for the active engine. Assigning updates the matching engine's selection and activates it.
+    var selectedModelID: String {
+        get {
+            selectedEngine == .tinyasr ? selectedTinyASRModelID : selectedWhisperModelID
+        }
+        set {
+            let targetEngine = WhisperModelSpec.engine(for: newValue)
+            if targetEngine == .tinyasr {
+                if selectedTinyASRModelID != newValue {
+                    selectedTinyASRModelID = newValue
+                }
+            } else {
+                if selectedWhisperModelID != newValue {
+                    selectedWhisperModelID = newValue
+                }
+            }
+            if selectedEngine != targetEngine {
+                selectedEngine = targetEngine
+            }
         }
     }
 
@@ -152,12 +352,26 @@ final class WhisperModelManager {
     }
 
     private init() {
-        let saved = UserDefaults.standard.string(forKey: selectedKey)
-        if let saved, WhisperModelSpec.all.contains(where: { $0.id == saved }) {
-            selectedModelID = saved
+        if let savedEngine = UserDefaults.standard.string(forKey: engineKey).flatMap(SpeechEngine.init(rawValue:)) {
+            selectedEngine = savedEngine
         } else {
-            selectedModelID = WhisperModelSpec.defaultModel.id
+            selectedEngine = .whisperkit
         }
+
+        let savedWhisper = UserDefaults.standard.string(forKey: selectedWhisperKey)
+        if let savedWhisper, WhisperModelSpec.whisperModels.contains(where: { $0.id == savedWhisper }) {
+            selectedWhisperModelID = savedWhisper
+        } else {
+            selectedWhisperModelID = WhisperModelSpec.defaultWhisperModel.id
+        }
+
+        let savedTinyASR = UserDefaults.standard.string(forKey: selectedTinyASRKey)
+        if let savedTinyASR, TinyASREngine.validPackName(from: savedTinyASR) != nil {
+            selectedTinyASRModelID = savedTinyASR
+        } else {
+            selectedTinyASRModelID = WhisperModelSpec.defaultTinyASRModel.id
+        }
+
         let savedLang = UserDefaults.standard.string(forKey: languageKey)
         if let savedLang, WhisperLanguage.all.contains(where: { $0.code == savedLang }) {
             selectedLanguageCode = savedLang
@@ -167,7 +381,10 @@ final class WhisperModelManager {
     }
 
     var selectedSpec: WhisperModelSpec {
-        WhisperModelSpec.all.first(where: { $0.id == selectedModelID }) ?? .defaultModel
+        if let spec = WhisperModelSpec.all.first(where: { $0.id == selectedModelID }) {
+            return spec
+        }
+        return selectedEngine == .tinyasr ? .defaultTinyASRModel : .defaultWhisperModel
     }
 
     var selectedLanguage: WhisperLanguage {
@@ -205,10 +422,13 @@ final class WhisperModelManager {
     }
 
     func isDownloaded(_ modelID: String) -> Bool {
-        localFolder(for: modelID) != nil
+        if WhisperModelSpec.engine(for: modelID) == .tinyasr {
+            return TinyASREngine.shared.isDownloaded(modelID: modelID)
+        }
+        return localFolder(for: modelID) != nil
     }
 
-    /// Download the selected model with progress reporting (0...1).
+    /// Download the selected model or pack with progress reporting (0...1).
     func download(modelID: String, onProgress: ((Double) -> Void)? = nil) async throws -> URL {
         guard downloadingModelID == nil else {
             throw MCPError(message: "Model \(downloadingModelID ?? "") is already downloading.")
@@ -225,6 +445,15 @@ final class WhisperModelManager {
         }
 
         do {
+            if WhisperModelSpec.engine(for: modelID) == .tinyasr {
+                return try await TinyASREngine.shared.download(modelID: modelID) { frac in
+                    Task { @MainActor in
+                        WhisperModelManager.shared.downloadProgress = frac
+                        onProgress?(frac)
+                        NotificationCenter.default.post(name: .whisperModelsDidChange, object: WhisperModelManager.shared)
+                    }
+                }
+            }
             let base = modelsBaseURL
             let folder = try await WhisperKit.download(
                 variant: modelID,
@@ -245,8 +474,13 @@ final class WhisperModelManager {
         }
     }
 
-    /// Delete a downloaded model from disk.
+    /// Delete a downloaded model or pack from disk.
     func deleteModel(_ modelID: String) throws {
+        if WhisperModelSpec.engine(for: modelID) == .tinyasr {
+            try TinyASREngine.shared.deleteModel(modelID: modelID)
+            NotificationCenter.default.post(name: .whisperModelsDidChange, object: self)
+            return
+        }
         guard let folder = localFolder(for: modelID) else { return }
         if loadedModelID == modelID {
             loadedPipe = nil
@@ -256,17 +490,66 @@ final class WhisperModelManager {
         NotificationCenter.default.post(name: .whisperModelsDidChange, object: self)
     }
 
-    /// Transcribe a media file (or its `[start, start+duration]` segment) using a local WhisperKit model.
+    /// Transcribe a media file (or its `[start, start+duration]` segment) using WhisperKit or TinyASR.
     func transcribe(
         url: URL,
         start: Double? = nil,
         duration: Double? = nil,
         language: String? = nil,
         modelID: String? = nil,
+        engine: SpeechEngine? = nil,
+        context: String? = nil,
         autoDownload: Bool = false,
-        wordTimestamps: Bool = true
+        wordTimestamps: Bool = true,
+        onProgress: (@Sendable (Double) -> Void)? = nil
     ) async throws -> TranscriptOutput {
-        let targetID = modelID ?? selectedModelID
+        let normalizedModelID = modelID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            ? modelID?.trimmingCharacters(in: .whitespacesAndNewlines)
+            : nil
+
+        let effectiveEngine: SpeechEngine
+        if let mid = normalizedModelID {
+            let inferred = WhisperModelSpec.engine(for: mid)
+            if let explicit = engine, explicit != inferred {
+                throw MCPError(
+                    message: "Requested engine '\(explicit.rawValue)' conflicts with model_id '\(mid)' (belongs to '\(inferred.rawValue)')."
+                )
+            }
+            effectiveEngine = inferred
+        } else {
+            effectiveEngine = engine ?? selectedEngine
+        }
+
+        let targetID = normalizedModelID
+            ?? (effectiveEngine == .tinyasr ? selectedTinyASRModelID : selectedWhisperModelID)
+
+        let rawLang = (language?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+            ?? selectedLanguageCode
+        let explicitLang = (rawLang != "auto") ? rawLang : nil
+
+        if effectiveEngine == .tinyasr {
+            _ = try TinyASREngine.parsePackName(from: targetID)
+            if !TinyASREngine.shared.isDownloaded(modelID: targetID) {
+                if autoDownload {
+                    _ = try await download(modelID: targetID)
+                } else {
+                    throw MCPError(
+                        message: "TinyASR pack '\(targetID)' is not downloaded yet. Open Settings (⌘,) in Cutboard to download it, or call download_whisper_model(model_id: \"\(targetID)\")."
+                    )
+                }
+            }
+            return try await TinyASREngine.shared.transcribe(
+                url: url,
+                start: start,
+                duration: duration,
+                language: explicitLang,
+                modelID: targetID,
+                context: context,
+                wordTimestamps: wordTimestamps,
+                onProgress: onProgress
+            )
+        }
+
         let folder: URL
         if let existing = localFolder(for: targetID) {
             folder = existing
@@ -278,6 +561,7 @@ final class WhisperModelManager {
             )
         }
 
+        onProgress?(0.06)
         let pipe: WhisperKit
         if let existing = loadedPipe, loadedModelID == targetID {
             pipe = existing
@@ -295,6 +579,30 @@ final class WhisperModelManager {
             loadedModelID = targetID
             pipe = created
         }
+        onProgress?(0.15)
+
+        let expectedDuration: Double
+        if let d = duration, d > 0 {
+            expectedDuration = d
+        } else if let cmDur = try? await AVURLAsset(url: url).load(.duration), cmDur.seconds.isFinite, cmDur.seconds > 0 {
+            expectedDuration = cmDur.seconds
+        } else {
+            expectedDuration = 30.0
+        }
+
+        final class MonotonicProgress: @unchecked Sendable {
+            private let lock = NSLock()
+            private var maxReported: Double
+            init(initial: Double) { self.maxReported = initial }
+            func advance(to candidate: Double, minStep: Double) -> Double? {
+                lock.lock()
+                defer { lock.unlock() }
+                guard candidate > maxReported + minStep else { return nil }
+                maxReported = candidate
+                return candidate
+            }
+        }
+        let progressTracker = MonotonicProgress(initial: 0.15)
 
         var clipTimestamps: [Float] = []
         if let s = start {
@@ -303,10 +611,6 @@ final class WhisperModelManager {
                 clipTimestamps.append(Float(max(0, s + d)))
             }
         }
-
-        let rawLang = (language?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
-            ?? selectedLanguageCode
-        let explicitLang = (rawLang != "auto") ? rawLang : nil
 
         let options = DecodingOptions(
             verbose: false,
@@ -324,7 +628,19 @@ final class WhisperModelManager {
             noSpeechThreshold: 0.6
         )
 
-        let results: [TranscriptionResult] = try await pipe.transcribe(audioPath: url.path, decodeOptions: options)
+        let results: [TranscriptionResult] = try await pipe.transcribe(
+            audioPath: url.path,
+            decodeOptions: options,
+            callback: { progress in
+                let approxSec = Double(progress.windowId) * 30.0 + min(28.0, Double(progress.tokens.count) * 0.25)
+                let frac = min(0.96, max(0.15, 0.15 + 0.81 * (approxSec / max(expectedDuration, 1.0))))
+                if let reported = progressTracker.advance(to: frac, minStep: 0.01) {
+                    onProgress?(reported)
+                }
+                return nil
+            }
+        )
+        onProgress?(0.99)
         let detectedLang = results.first?.language ?? explicitLang ?? "unknown"
 
         let tokenRegex = try? NSRegularExpression(pattern: #"<\|[^|]+\|>"#)

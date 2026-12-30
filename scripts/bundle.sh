@@ -5,14 +5,28 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+if [ ! -f Vendor/TinyASR/libtinyasr.dylib ]; then
+    ./scripts/build-tinyasr.sh
+fi
+
 CONFIG="${1:-release}"
 swift build -c "$CONFIG"
 BIN="$(swift build -c "$CONFIG" --show-bin-path)/Cutboard"
 
 APP="build/Cutboard.app"
 rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Frameworks"
 cp "$BIN" "$APP/Contents/MacOS/Cutboard"
+cp Vendor/TinyASR/libtinyasr.dylib "$APP/Contents/Frameworks/libtinyasr.dylib"
+
+if [ ! -f Resources/AppIcon.icns ] && [ -f Resources/AppIcon-source.png ]; then
+    ICONSET="$(mktemp -d)/AppIcon.iconset"
+    swift scripts/make-icon.swift Resources/AppIcon-source.png "$ICONSET"
+    iconutil -c icns "$ICONSET" -o Resources/AppIcon.icns
+fi
+if [ -f Resources/AppIcon.icns ]; then
+    cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
+fi
 
 cat > "$APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -23,11 +37,13 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <key>CFBundleDisplayName</key><string>Cutboard</string>
     <key>CFBundleIdentifier</key><string>app.cutboard.Cutboard</string>
     <key>CFBundleExecutable</key><string>Cutboard</string>
+    <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>0.1</string>
     <key>CFBundleVersion</key><string>1</string>
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>NSHighResolutionCapable</key><true/>
+    <key>NSAppSleepDisabled</key><true/>
     <key>NSPrincipalClass</key><string>NSApplication</string>
     <key>CFBundleDocumentTypes</key>
     <array>
@@ -48,5 +64,6 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
+codesign --force --sign - "$APP/Contents/Frameworks/libtinyasr.dylib" >/dev/null 2>&1 || true
 codesign --force --sign - "$APP" >/dev/null 2>&1 || true
 echo "Done: $APP"

@@ -15,6 +15,7 @@ final class MiniPlayer {
     /// Whether to show the overlay player (always visible except when the floating `PreviewPanel` is open).
     var showsOverlay = true {
         didSet {
+            videoLayer.player = showsOverlay ? player : nil
             setOverlayHidden(!showsOverlay)
             if showsOverlay, lastBounds.width > 0 {
                 layoutPinned(bounds: lastBounds)
@@ -44,8 +45,14 @@ final class MiniPlayer {
 
     /// Playback is active (Spacebar). Hovering does not scrub while playing.
     private(set) var isPlaying = false {
-        didSet { if isPlaying != oldValue { updatePlayPauseIcon() } }
+        didSet {
+            if isPlaying != oldValue {
+                updatePlayPauseIcon()
+                onPlayingChanged?(isPlaying)
+            }
+        }
     }
+    var onPlayingChanged: ((Bool) -> Void)?
     private var playAfterSeek = false
     /// Clip reached the end of playback.
     var onPlaybackEnded: (() -> Void)?
@@ -61,6 +68,9 @@ final class MiniPlayer {
     private let playPauseLayer = CALayer()
     private let playPauseIcon = CALayer()
     private let playPauseSize: CGFloat = 52
+    private let fullscreenLayer = CALayer()
+    private let fullscreenIcon = CALayer()
+    private let fullscreenSize: CGFloat = 24
     private(set) var isHovered = false
     /// Pinned viewport origin (screen coordinates); initialized on first display
     /// and updated when the user drags the viewport with the mouse.
@@ -88,7 +98,7 @@ final class MiniPlayer {
         player.actionAtItemEnd = .none
         player.automaticallyWaitsToMinimizeStalling = false
 
-        videoLayer = AVPlayerLayer(player: player)
+        videoLayer = AVPlayerLayer(player: showsOverlay ? player : nil)
         videoLayer.videoGravity = .resizeAspect
         videoLayer.backgroundColor = NSColor.black.cgColor
 
@@ -141,8 +151,24 @@ final class MiniPlayer {
         content.addSublayer(playPauseLayer)
         updatePlayPauseIcon()
 
+        fullscreenLayer.backgroundColor = NSColor(white: 0, alpha: 0.58).cgColor
+        fullscreenLayer.borderWidth = 1
+        fullscreenLayer.borderColor = NSColor(white: 1, alpha: 0.24).cgColor
+        fullscreenLayer.cornerRadius = 5
+        fullscreenLayer.isHidden = true
+        let fsCfg = NSImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
+            .applying(NSImage.SymbolConfiguration(hierarchicalColor: .white))
+        fullscreenIcon.contents = NSImage(
+            systemSymbolName: "arrow.up.left.and.arrow.down.right",
+            accessibilityDescription: "Fullscreen Preview"
+        )?.withSymbolConfiguration(fsCfg)
+        fullscreenIcon.contentsGravity = .resizeAspect
+        fullscreenLayer.addSublayer(fullscreenIcon)
+        content.addSublayer(fullscreenLayer)
+
         for l in [layer, content, videoLayer, timeLabel, barBackground, barFill,
-                  subtitleBackground, subtitleLabel, playPauseLayer, playPauseIcon] {
+                  subtitleBackground, subtitleLabel, playPauseLayer, playPauseIcon,
+                  fullscreenLayer, fullscreenIcon] {
             l.actions = ["position": NSNull(), "bounds": NSNull(), "hidden": NSNull(),
                          "contents": NSNull(), "frame": NSNull()]
         }
@@ -174,6 +200,7 @@ final class MiniPlayer {
         timeLabel.contentsScale = scale
         videoLayer.contentsScale = scale
         playPauseIcon.contentsScale = scale
+        fullscreenIcon.contentsScale = scale
         subtitleLabel.contentsScale = scale
     }
 
@@ -243,12 +270,19 @@ final class MiniPlayer {
         return playPauseLayer.frame.contains(local)
     }
 
+    func fullscreenHitTest(screen p: CGPoint) -> Bool {
+        guard showsOverlay, !layer.isHidden else { return false }
+        let local = CGPoint(x: p.x - layer.frame.minX, y: p.y - layer.frame.minY)
+        return fullscreenLayer.frame.insetBy(dx: -4, dy: -4).contains(local)
+    }
+
     func setHovered(_ hovered: Bool) {
         guard isHovered != hovered else { return }
         isHovered = hovered
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         playPauseLayer.isHidden = !hovered
+        fullscreenLayer.isHidden = !hovered
         CATransaction.commit()
     }
 
@@ -480,20 +514,82 @@ final class MiniPlayer {
         CATransaction.commit()
     }
 
-    /// Detach whichever clip is currently loaded (segments may have changed after undo/redo).
+    private final class UncheckedPlayerItemBox: @unchecked Sendable {
+        let item: AVPlayerItem
+        init(_ item: AVPlayerItem) { self.item = item }
+    }
+
+    /// Unconditionally reset playback, seek state, metadata, and release the current `AVPlayerItem` off the main thread.
+    private func resetPlayer() {
+        isPlaying = false
+        playingHasVideo = false
+        playAfterSeek = false
+        isActive = false
+        player.pause()
+        player.isMuted = true
+
+        itemID = nil
+        currentName = nil
+        duration = 0
+        currentDuration = 0
+        sourceStart = 0
+        isSeeking = false
+        pendingSeek = nil
+        lastRequestedTime = -1
+        lastShownSource = -1
+        lastDisplayedTime = 0
+        labelOverride = nil
+        displayOffset = 0
+        displayTotal = 0
+
+        statusObservation?.invalidate()
+        statusObservation = nil
+
+        let oldItem = player.currentItem
+        oldItem?.cancelPendingSeeks()
+        player.replaceCurrentItem(with: nil)
+
+        if let oldItem {
+            let box = UncheckedPlayerItemBox(oldItem)
+            DispatchQueue.global(qos: .utility).async {
+                box.item.asset.cancelLoading()
+                _ = box.item
+            }
+        }
+
+        setSubtitle(nil)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let text = timeText(0)
+        timeLabel.string = text
+        timeLabel.frame.size.width = CGFloat(text.count) * 7.3 + 14
+        barFill.frame = CGRect(x: 0, y: barBackground.frame.minY, width: 0, height: 3)
+        CATransaction.commit()
+        hide()
+    }
+
+    /// Detach whichever clip or sequence is currently loaded (segments may have changed after undo/redo or project switch).
     func detachAll() {
-        if let id = itemID { detach(itemID: id) } else { stop() }
+        resetPlayer()
     }
 
     /// Reset the player if the currently open clip was deleted.
     func detach(itemID id: UUID) {
         guard itemID == id else { return }
-        stop()
-        hide()
-        itemID = nil
-        currentName = nil
-        statusObservation = nil
-        player.replaceCurrentItem(with: nil)
+        resetPlayer()
+    }
+
+    /// Remove observers and release playback resources during teardown.
+    func invalidate() {
+        resetPlayer()
+        if let obs = timeObserver {
+            player.removeTimeObserver(obs)
+            timeObserver = nil
+        }
+        if let obs = endObserver {
+            NotificationCenter.default.removeObserver(obs)
+            endObserver = nil
+        }
     }
 
     // MARK: - Private
@@ -566,6 +662,22 @@ final class MiniPlayer {
             height: playPauseSize
         )
         playPauseLayer.isHidden = !isHovered
+
+        fullscreenLayer.frame = CGRect(
+            x: w - 8 - fullscreenSize,
+            y: h - 3 - 8 - fullscreenSize,
+            width: fullscreenSize,
+            height: fullscreenSize
+        )
+        let fsIconSize: CGFloat = 14
+        fullscreenIcon.frame = CGRect(
+            x: ((fullscreenSize - fsIconSize) / 2).rounded(),
+            y: ((fullscreenSize - fsIconSize) / 2).rounded(),
+            width: fsIconSize,
+            height: fsIconSize
+        )
+        fullscreenLayer.isHidden = !isHovered
+
         layoutSubtitle()
         updateBar(time: lastDisplayedTime)
     }

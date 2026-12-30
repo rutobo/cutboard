@@ -61,6 +61,11 @@ final class CanvasItem {
     /// Explicit audio fade-out duration in seconds (`nil` = automatic cut-hygiene micro-fade).
     var audioFadeOutSeconds: Double? = nil
 
+    /// Live transcription progress (`0.0...1.0`) shown as a left-to-right sweep overlay on the clip or timeline block; `nil` when idle.
+    var transcriptionProgress: Double? = nil {
+        didSet { updateTranscriptionOverlay() }
+    }
+
     /// Subtitle text at `localTime` (seconds from the start of the clip).
     func subtitleText(atClipTime localTime: Double) -> String? {
         guard !subtitles.isEmpty else { return nil }
@@ -79,6 +84,11 @@ final class CanvasItem {
     private let audioBackground = CALayer()
     private let waveLayer = CAShapeLayer()
     private let videoBackground = CALayer()
+
+    // Live transcription sweep overlay layers (lazily attached).
+    private var transcriptionFillLayer: CAGradientLayer?
+    private var transcriptionEdgeLayer: CALayer?
+    private var transcriptionBarLayer: CALayer?
 
     var name: String {
         if isTimeline { return title }
@@ -176,15 +186,19 @@ final class CanvasItem {
     /// Cap on tiles per clip — beyond this, tiles widen and frames crop.
     private static let maxTiles = 400
 
-    private lazy var stripGenerator: AVAssetImageGenerator = {
+    private var _stripGenerator: AVAssetImageGenerator?
+
+    private func ensureStripGenerator() -> AVAssetImageGenerator {
+        if let g = _stripGenerator { return g }
         let g = AVAssetImageGenerator(asset: asset)
         g.appliesPreferredTrackTransform = true
         g.maximumSize = CGSize(width: 480, height: 200)
         // Small tolerance lets the decoder pick the nearest keyframe, which is much faster.
         g.requestedTimeToleranceBefore = CMTime(value: 1, timescale: 10)
         g.requestedTimeToleranceAfter = CMTime(value: 1, timescale: 10)
+        _stripGenerator = g
         return g
-    }()
+    }
 
     /// - Parameter origin: top-left corner; left edge is the clip start on the time axis.
     init(id: UUID = UUID(), url: URL, origin: CGPoint) {
@@ -553,17 +567,24 @@ final class CanvasItem {
 
     /// Divider thickness between filmstrip tiles, in world units.
     private var hairline: CGFloat = 0.5
+    /// Last known canvas screen scale (for constant-screen-thickness overlays).
+    private var screenScale: CGFloat = 1
 
     /// Clip layers live in world space and scale with zoom — recalculate tile dividers
     /// so their screen thickness stays constant.
     func setScreenScale(_ scale: CGFloat) {
-        let newHairline = 0.5 / scale
+        let safeScale = max(scale, 0.0001)
+        let newHairline = 0.5 / safeScale
         guard abs(newHairline - hairline) > 0.00001 else { return }
         hairline = newHairline
+        screenScale = safeScale
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         for tile in tiles { tile.borderWidth = newHairline }
         CATransaction.commit()
+        if transcriptionProgress != nil {
+            layoutTranscriptionOverlay(animated: false)
+        }
     }
 
     func setAudioGap(_ gap: CGFloat) {
@@ -647,16 +668,61 @@ final class CanvasItem {
         }
     }
 
+    /// Cancel in-flight filmstrip decoding without discarding assets (used for undoable deletes).
+    func cancelFilmstrip() {
+        pending.removeAll()
+        worker?.cancel()
+        worker = nil
+    }
+
+    /// Tear down all UI layers and return AVFoundation handles so the caller can cancel and release them off the main thread.
+    func prepareForTeardown() -> [AnyObject] {
+        pending.removeAll()
+        worker?.cancel()
+        worker = nil
+
+        var avHandles: [AnyObject] = []
+        if let gen = _stripGenerator {
+            avHandles.append(gen)
+            _stripGenerator = nil
+        }
+        if !isTimeline {
+            avHandles.append(asset)
+            if let a = audio?.asset, a !== asset {
+                avHandles.append(a)
+            }
+        }
+
+        audio = nil
+        thumbs.removeAll()
+        thumbOrder.removeAll()
+        poster = nil
+        visibleKeys.removeAll()
+        transcriptionProgress = nil
+        for tile in tiles {
+            tile.contents = nil
+            tile.removeFromSuperlayer()
+        }
+        tiles.removeAll()
+        tileKeys.removeAll()
+        layer.contents = nil
+        layer.removeFromSuperlayer()
+        return avHandles
+    }
+
     private func drainFilmstrip() async {
+        defer { worker = nil }
+        let generator = ensureStripGenerator()
         while !pending.isEmpty {
+            guard !Task.isCancelled else { break }
             let key = pending.removeFirst()
             guard thumbs[key] == nil else { continue }
             let time = CMTime(value: key, timescale: 1000)
-            if let (image, _) = try? await stripGenerator.image(at: time) {
+            if let (image, _) = try? await generator.image(at: time) {
+                guard !Task.isCancelled else { break }
                 store(image, for: key)
             }
         }
-        worker = nil
     }
 
     private func store(_ thumb: CGImage, for key: Int64) {
@@ -678,11 +744,108 @@ final class CanvasItem {
         CATransaction.commit()
     }
 
+    private func ensureTranscriptionOverlayLayers() {
+        guard transcriptionFillLayer == nil else { return }
+
+        let fill = CAGradientLayer()
+        fill.zPosition = 50
+        fill.startPoint = CGPoint(x: 0, y: 0.5)
+        fill.endPoint = CGPoint(x: 1, y: 0.5)
+        fill.colors = [
+            NSColor(calibratedRed: 0.16, green: 0.84, blue: 0.78, alpha: 0.12).cgColor,
+            NSColor(calibratedRed: 0.16, green: 0.84, blue: 0.78, alpha: 0.36).cgColor,
+        ]
+        fill.isHidden = true
+
+        let edge = CALayer()
+        edge.zPosition = 51
+        edge.backgroundColor = NSColor(calibratedRed: 0.22, green: 0.94, blue: 0.88, alpha: 0.95).cgColor
+        edge.shadowColor = NSColor(calibratedRed: 0.22, green: 0.94, blue: 0.88, alpha: 1.0).cgColor
+        edge.shadowOpacity = 0.85
+        edge.shadowOffset = .zero
+        edge.isHidden = true
+
+        let bar = CALayer()
+        bar.zPosition = 52
+        bar.backgroundColor = NSColor(calibratedRed: 0.22, green: 0.94, blue: 0.88, alpha: 0.95).cgColor
+        bar.isHidden = true
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.addSublayer(fill)
+        layer.addSublayer(edge)
+        layer.addSublayer(bar)
+        CATransaction.commit()
+
+        transcriptionFillLayer = fill
+        transcriptionEdgeLayer = edge
+        transcriptionBarLayer = bar
+    }
+
+    private func updateTranscriptionOverlay() {
+        guard transcriptionProgress != nil else {
+            guard let fill = transcriptionFillLayer,
+                  let edge = transcriptionEdgeLayer,
+                  let bar = transcriptionBarLayer else { return }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            fill.isHidden = true
+            edge.isHidden = true
+            bar.isHidden = true
+            CATransaction.commit()
+            return
+        }
+
+        ensureTranscriptionOverlayLayers()
+        let wasHidden = transcriptionFillLayer?.isHidden ?? true
+        if wasHidden {
+            layoutTranscriptionOverlay(animated: false)
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            transcriptionFillLayer?.isHidden = false
+            transcriptionEdgeLayer?.isHidden = false
+            transcriptionBarLayer?.isHidden = false
+            CATransaction.commit()
+        } else {
+            layoutTranscriptionOverlay(animated: true)
+        }
+    }
+
+    private func layoutTranscriptionOverlay(animated: Bool) {
+        guard let progress = transcriptionProgress,
+              let fill = transcriptionFillLayer,
+              let edge = transcriptionEdgeLayer,
+              let bar = transcriptionBarLayer else { return }
+
+        let clamped = CGFloat(max(0.0, min(1.0, progress)))
+        let b = layer.bounds
+        let fillWidth = b.width * clamped
+        let safeScale = max(screenScale, 0.0001)
+        let edgeWidth = max(2.0 / safeScale, 1.5)
+        let barHeight = max(3.0 / safeScale, 2.0)
+
+        CATransaction.begin()
+        if animated {
+            CATransaction.setAnimationDuration(0.15)
+            CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
+        } else {
+            CATransaction.setDisableActions(true)
+        }
+        fill.frame = CGRect(x: 0, y: 0, width: fillWidth, height: b.height)
+        edge.frame = CGRect(x: max(0, fillWidth - edgeWidth), y: 0, width: edgeWidth, height: b.height)
+        edge.shadowRadius = 6.0 / safeScale
+        bar.frame = CGRect(x: 0, y: b.height - barHeight, width: fillWidth, height: barHeight)
+        CATransaction.commit()
+    }
+
     private func syncLayer() {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         layer.frame = visualFrame
         CATransaction.commit()
+        if transcriptionProgress != nil {
+            layoutTranscriptionOverlay(animated: false)
+        }
     }
 }
 

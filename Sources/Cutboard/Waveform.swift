@@ -30,6 +30,7 @@ final class WaveformCache {
 
     private var peaks: [URL: [Float]] = [:]
     private var waiting: [URL: [() -> Void]] = [:]
+    private var generation: UInt64 = 0
     /// Dedicated bounded queue outside the Swift cooperative pool:
     /// blocking `AVAssetReaderOutput.copyNextSampleBuffer()` must not starve
     /// async/await threads, or importing dozens of files will stall.
@@ -43,32 +44,56 @@ final class WaveformCache {
 
     func peaks(for url: URL) -> [Float]? { peaks[url] }
 
+    func cancelPending() {
+        generation &+= 1
+        workQueue.cancelAllOperations()
+        waiting.removeAll()
+    }
+
     /// Compute peaks (if not yet cached) and invoke `done` when ready.
     func request(_ url: URL, then done: @escaping () -> Void) {
         if peaks[url] != nil { done(); return }
         if waiting[url] != nil { waiting[url]?.append(done); return }
         waiting[url] = [done]
-        workQueue.addOperation { [weak self] in
-            let result = WaveformCache.computeSync(url)
+        let gen = generation
+        let op = BlockOperation()
+        op.addExecutionBlock { [weak self, weak op] in
+            if op?.isCancelled ?? true { return }
+            let result = WaveformCache.computeSync(url, isCancelled: { op?.isCancelled ?? true })
+            if op?.isCancelled ?? true { return }
             DispatchQueue.main.async {
-                guard let self else { return }
-                self.peaks[url] = result ?? []
-                let callbacks = self.waiting.removeValue(forKey: url) ?? []
-                callbacks.forEach { $0() }
+                MainActor.assumeIsolated {
+                    guard let self, self.generation == gen else { return }
+                    self.peaks[url] = result ?? []
+                    let callbacks = self.waiting.removeValue(forKey: url) ?? []
+                    callbacks.forEach { $0() }
+                }
             }
         }
+        workQueue.addOperation(op)
     }
 
-    nonisolated static func computeSync(_ url: URL) -> [Float]? {
+    nonisolated static func computeSync(_ url: URL, isCancelled: () -> Bool = { false }) -> [Float]? {
+        if isCancelled() { return nil }
+        final class TrackBox: @unchecked Sendable {
+            var track: AVAssetTrack?
+        }
         let asset = AVURLAsset(url: url)
         let sem = DispatchSemaphore(value: 0)
-        var track: AVAssetTrack?
+        let trackBox = TrackBox()
         asset.loadTracks(withMediaType: .audio) { tracks, _ in
-            track = tracks?.first
+            trackBox.track = tracks?.first
             sem.signal()
         }
-        sem.wait()
-        guard let track,
+        if sem.wait(timeout: .now() + 15) == .timedOut {
+            asset.cancelLoading()
+            return nil
+        }
+        if isCancelled() {
+            asset.cancelLoading()
+            return nil
+        }
+        guard let track = trackBox.track,
               let reader = try? AVAssetReader(asset: asset) else { return nil }
         let sampleRate = 8000.0
         let output = AVAssetReaderAudioMixOutput(audioTracks: [track], audioSettings: [
@@ -89,6 +114,10 @@ final class WaveformCache {
         var count = 0
         var peak: Int32 = 0
         while let buffer = output.copyNextSampleBuffer() {
+            if isCancelled() {
+                reader.cancelReading()
+                return nil
+            }
             guard let block = CMSampleBufferGetDataBuffer(buffer) else { continue }
             let length = CMBlockBufferGetDataLength(block)
             var samples = [Int16](repeating: 0, count: length / 2)

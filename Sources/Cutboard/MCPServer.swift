@@ -42,20 +42,70 @@ enum MCPSocket {
         return addr
     }
 
-    static func readLine(fd: Int32) -> Data? {
+    enum ReadLineResult {
+        case data(Data)
+        case eof
+        case timedOut
+        case error(Int32)
+    }
+
+    static func setTimeouts(fd: Int32, readSeconds: Double?, writeSeconds: Double?) {
+        if let r = readSeconds, r > 0 {
+            let secs = Int(r.rounded(.down))
+            let usecs = __darwin_suseconds_t(((r - Double(secs)) * 1_000_000).rounded())
+            var tv = timeval(tv_sec: secs, tv_usec: usecs)
+            _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        }
+        if let w = writeSeconds, w > 0 {
+            let secs = Int(w.rounded(.down))
+            let usecs = __darwin_suseconds_t(((w - Double(secs)) * 1_000_000).rounded())
+            var tv = timeval(tv_sec: secs, tv_usec: usecs)
+            _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        }
+    }
+
+    static func timeoutSeconds(for toolName: String) -> Double {
+        switch toolName {
+        case "transcribe_clip", "download_whisper_model", "export_timeline",
+             "import_fcpxml", "analyze_audio", "detect_scenes":
+            return 600
+        case "open_project", "import_media", "render_contact_sheet",
+             "render_timeline_sheet", "inspect_cuts", "assemble_timeline", "batch":
+            return 60
+        default:
+            return 30
+        }
+    }
+
+    static func readLineDetailed(fd: Int32) -> ReadLineResult {
         var data = Data()
         var buf = [UInt8](repeating: 0, count: 4096)
         while true {
             let n = Darwin.read(fd, &buf, buf.count)
-            if n <= 0 {
-                return data.isEmpty ? nil : data
+            if n < 0 {
+                let err = errno
+                if err == EINTR { continue }
+                if err == EAGAIN || err == EWOULDBLOCK {
+                    return .timedOut
+                }
+                return data.isEmpty ? .error(err) : .data(data)
+            }
+            if n == 0 {
+                return data.isEmpty ? .eof : .data(data)
             }
             if let nl = buf[0..<n].firstIndex(of: 0x0A) {
                 data.append(contentsOf: buf[0..<nl])
-                return data
+                return .data(data)
             }
             data.append(contentsOf: buf[0..<n])
         }
+    }
+
+    static func readLine(fd: Int32) -> Data? {
+        if case .data(let d) = readLineDetailed(fd: fd) {
+            return d
+        }
+        return nil
     }
 
     static func writeAll(fd: Int32, data: Data) -> Bool {
@@ -64,7 +114,11 @@ enum MCPSocket {
             var sent = 0
             while sent < raw.count {
                 let n = Darwin.write(fd, base.advanced(by: sent), raw.count - sent)
-                if n <= 0 { return false }
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    return false
+                }
+                if n == 0 { return false }
                 sent += n
             }
             return true
@@ -85,6 +139,10 @@ enum MCPSocket {
         var nosig: Int32 = 1
         Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, socklen_t(MemoryLayout<Int32>.size))
 
+        let toolName = payload["name"] as? String ?? ""
+        let toolTimeout = timeoutSeconds(for: toolName)
+        setTimeouts(fd: fd, readSeconds: toolTimeout + 5, writeSeconds: 10)
+
         let connected = withUnsafePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
                 Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
@@ -104,11 +162,20 @@ enum MCPSocket {
             return .failure(.init(message: "Failed to send request to Cutboard.app."))
         }
 
-        guard let respData = readLine(fd: fd),
-              let resp = (try? JSONSerialization.jsonObject(with: respData)) as? [String: Any] else {
+        switch readLineDetailed(fd: fd) {
+        case .data(let respData):
+            guard let resp = (try? JSONSerialization.jsonObject(with: respData)) as? [String: Any] else {
+                return .failure(.init(message: "Empty or invalid response from Cutboard.app."))
+            }
+            return .success(resp)
+        case .timedOut:
+            let label = toolName.isEmpty ? "request" : "'\(toolName)'"
+            return .failure(.init(
+                message: "Timed out after \(Int(toolTimeout + 5))s waiting for Cutboard.app to respond to \(label)."
+            ))
+        case .eof, .error:
             return .failure(.init(message: "Empty or invalid response from Cutboard.app."))
         }
-        return .success(resp)
     }
 }
 
@@ -383,38 +450,40 @@ enum MCPTools {
         ],
         [
             "name": "list_whisper_models",
-            "description": "List available native WhisperKit CoreML models, which ones are downloaded locally, and which model is currently selected.",
+            "description": "List available built-in speech recognition models across both engines ('whisperkit' CoreML models and 'tinyasr' fast CPU language packs with 'tinyasr:*' IDs), which ones are downloaded locally, and which engine/model is currently selected.",
             "inputSchema": ["type": "object", "properties": [:]],
         ],
         [
             "name": "download_whisper_model",
-            "description": "Download a native WhisperKit CoreML model into Application Support (not bundled in the app). Users can also choose and download models in Cutboard Settings (⌘,).",
+            "description": "Download a built-in speech recognition model into Application Support (not bundled in the app). Supports both WhisperKit CoreML model IDs and TinyASR pack IDs ('tinyasr:<pack>', e.g. 'tinyasr:en-ru-uk'). Users can also choose and download models in Cutboard Settings (⌘,).",
             "inputSchema": [
                 "type": "object",
                 "properties": [
                     "model_id": [
                         "type": "string",
-                        "description": "Optional model ID from list_whisper_models (defaults to currently selected model).",
+                        "description": "Optional model or pack ID from list_whisper_models (WhisperKit ID or 'tinyasr:<pack>', defaults to currently selected model).",
                     ],
                     "select": [
                         "type": "boolean",
-                        "description": "Set as active model after downloading (default: true).",
+                        "description": "Set as active model (and matching engine) after downloading (default: true).",
                     ],
                 ],
             ],
         ],
         [
             "name": "transcribe_clip",
-            "description": "Transcribe speech with segment- and word-level timestamps using the built-in native WhisperKit engine. Pass either a canvas clip 'id' (transcribes its trimmed range) or a local file 'path'. Transcripts (including word timestamps) are cached on the clip and persisted in .cutboard project files. Supports 99+ languages with automatic language detection.",
+            "description": "Transcribe speech with segment- and word-level timestamps using the built-in speech engine ('whisperkit' CoreML for maximum multilingual precision or 'tinyasr' INT4 Zipformer CPU for ~150x real-time speed). Pass either a canvas clip 'id' (transcribes its trimmed range) or a local file 'path'. Transcripts (including word timestamps) are cached on the clip and persisted in .cutboard project files.",
             "inputSchema": [
                 "type": "object",
                 "properties": [
                     "id": ["type": "string", "description": "UUID of a clip on the canvas."],
                     "path": ["type": "string", "description": "Absolute path to a local video/audio file (used if 'id' is omitted)."],
+                    "engine": ["type": "string", "enum": ["whisperkit", "tinyasr"], "description": "Optional speech engine override ('whisperkit' or 'tinyasr'). Defaults to the engine inferred from model_id or the currently selected engine."],
                     "language": ["type": "string", "description": "Optional ISO language code (e.g. 'ru', 'en'). Omit or pass 'auto' for auto-detection."],
-                    "model_id": ["type": "string", "description": "Optional Whisper model ID (defaults to selected model)."],
-                    "auto_download": ["type": "boolean", "description": "Automatically download the model if missing (default: false)."],
-                    "word_timestamps": ["type": "boolean", "description": "Include per-word timestamps and probabilities (default: true)."],
+                    "model_id": ["type": "string", "description": "Optional model or pack ID (WhisperKit ID or 'tinyasr:<pack>', e.g. 'tinyasr:en-ru-uk'). Defaults to the selected model for the active engine."],
+                    "context": ["type": "string", "description": "Optional biasing context (proper nouns, names, or technical terms) used by TinyASR to improve recognition accuracy."],
+                    "auto_download": ["type": "boolean", "description": "Automatically download the model/pack if missing (default: false)."],
+                    "word_timestamps": ["type": "boolean", "description": "Include per-word timestamps (default: true)."],
                 ],
             ],
         ],
@@ -1071,9 +1140,40 @@ enum MCPStdioServer {
 final class MCPIPCServer: @unchecked Sendable {
     typealias Handler = @MainActor @Sendable (String, [String: Any]) async -> Result<[String: Any], MCPError>
 
+    private final class ResponseBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var timedOut = false
+        private var response: [String: Any]?
+
+        func setIfNotTimedOut(_ value: [String: Any]) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !timedOut else { return false }
+            response = value
+            return true
+        }
+
+        func markTimedOutAndTake() -> [String: Any]? {
+            lock.lock()
+            defer { lock.unlock() }
+            timedOut = true
+            return response
+        }
+
+        func take() -> [String: Any]? {
+            lock.lock()
+            defer { lock.unlock() }
+            return response
+        }
+    }
+
     private let socketPath: String
     private let handler: Handler
     private let queue = DispatchQueue(label: "app.cutboard.mcp.ipc", qos: .userInitiated)
+    private let stateLock = NSLock()
+    private var inFlight: [UUID: (name: String, startedAt: Date)] = [:]
+    private static let logQueue = DispatchQueue(label: "app.cutboard.mcp.ipc.log", qos: .utility)
+    private static let maxLogBytes: UInt64 = 1_048_576
     private var serverFD: Int32 = -1
     private var running = false
 
@@ -1138,8 +1238,11 @@ final class MCPIPCServer: @unchecked Sendable {
         while running {
             let clientFD = Darwin.accept(serverFD, nil, nil)
             if clientFD < 0 {
+                let err = errno
                 if !running { break }
-                continue
+                if err == EINTR || err == EAGAIN || err == EWOULDBLOCK { continue }
+                logIPC("acceptLoop stopping on errno=\(err)", emitStderr: true)
+                break
             }
             var nosig: Int32 = 1
             Darwin.setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &nosig, socklen_t(MemoryLayout<Int32>.size))
@@ -1151,6 +1254,7 @@ final class MCPIPCServer: @unchecked Sendable {
 
     private func handleClient(_ fd: Int32) {
         defer { Darwin.close(fd) }
+        MCPSocket.setTimeouts(fd: fd, readSeconds: 10, writeSeconds: 10)
         guard let line = MCPSocket.readLine(fd: fd),
               let req = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any],
               let name = req["name"] as? String else {
@@ -1158,21 +1262,109 @@ final class MCPIPCServer: @unchecked Sendable {
             return
         }
         let args = req["arguments"] as? [String: Any] ?? [:]
+        let toolTimeout = MCPSocket.timeoutSeconds(for: name)
+
+        let callID = UUID()
+        let startedAt = Date()
+        stateLock.lock()
+        inFlight[callID] = (name: name, startedAt: startedAt)
+        stateLock.unlock()
 
         let sema = DispatchSemaphore(value: 0)
-        var response: [String: Any] = ["ok": false, "error": "No response"]
-        Task { @MainActor in
+        let box = ResponseBox()
+        let task = Task { @MainActor in
             let result = await self.handler(name, args)
+            let payload: [String: Any]
             switch result {
             case .success(let data):
-                response = ["ok": true, "data": data]
+                payload = ["ok": true, "data": data]
             case .failure(let err):
-                response = ["ok": false, "error": err.message]
+                payload = ["ok": false, "error": err.message]
             }
-            sema.signal()
+
+            self.removeInFlight(callID)
+
+            let elapsed = Date().timeIntervalSince(startedAt)
+            if box.setIfNotTimedOut(payload) {
+                if elapsed > 5.0 {
+                    self.logIPC("Slow tool '\(name)' finished in \(String(format: "%.2f", elapsed))s", emitStderr: true)
+                }
+                sema.signal()
+            } else {
+                self.logIPC("Late completion for timed-out tool '\(name)' after \(String(format: "%.2f", elapsed))s", emitStderr: true)
+            }
         }
-        sema.wait()
+
+        if sema.wait(timeout: .now() + toolTimeout) == .timedOut {
+            if let completed = box.markTimedOutAndTake() {
+                send(fd: fd, completed)
+                return
+            }
+            task.cancel()
+            let elapsed = Date().timeIntervalSince(startedAt)
+            let summary = inFlightSummary()
+            logIPC(
+                "Timed out after \(String(format: "%.2f", elapsed))s waiting for '\(name)' (limit \(Int(toolTimeout))s; in-flight: \(summary))",
+                emitStderr: true
+            )
+            send(fd: fd, [
+                "ok": false,
+                "error": "Timed out after \(Int(toolTimeout))s waiting for '\(name)' on Cutboard main thread (in-flight: \(summary)).",
+            ])
+            return
+        }
+
+        let response = box.take() ?? ["ok": false, "error": "No response"]
         send(fd: fd, response)
+    }
+
+    private func removeInFlight(_ callID: UUID) {
+        stateLock.lock()
+        inFlight.removeValue(forKey: callID)
+        stateLock.unlock()
+    }
+
+    private func inFlightSummary() -> String {
+        let now = Date()
+        stateLock.lock()
+        let entries = inFlight.values.sorted { $0.startedAt < $1.startedAt }
+        stateLock.unlock()
+        guard !entries.isEmpty else { return "none" }
+        return entries.map { entry in
+            let age = max(0, now.timeIntervalSince(entry.startedAt))
+            return "\(entry.name) (\(String(format: "%.1f", age))s)"
+        }.joined(separator: ", ")
+    }
+
+    private func logIPC(_ message: String, emitStderr: Bool = false) {
+        let ts = ISO8601DateFormatter().string(from: Date())
+        let line = "[\(ts)] Cutboard MCP IPC: \(message)\n"
+        if emitStderr {
+            fputs(line, stderr)
+        }
+        Self.logQueue.async {
+            let dir = FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent("Library/Application Support/Cutboard", isDirectory: true)
+            let logURL = dir.appendingPathComponent("mcp-ipc.log")
+            let fm = FileManager.default
+            if !fm.fileExists(atPath: dir.path) {
+                try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            }
+            if let attrs = try? fm.attributesOfItem(atPath: logURL.path),
+               let size = attrs[.size] as? UInt64,
+               size > Self.maxLogBytes {
+                try? fm.removeItem(at: logURL)
+            }
+            guard let data = line.data(using: .utf8) else { return }
+            if fm.fileExists(atPath: logURL.path),
+               let fh = try? FileHandle(forWritingTo: logURL) {
+                defer { try? fh.close() }
+                _ = try? fh.seekToEnd()
+                try? fh.write(contentsOf: data)
+            } else {
+                try? data.write(to: logURL, options: .atomic)
+            }
+        }
     }
 
     private func send(fd: Int32, _ object: [String: Any]) {
