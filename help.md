@@ -119,13 +119,13 @@ Clips placed end-to-end on the same track form a chain:
 - **Rename a block:** double-click it (or right-click → **Rename**), type a new name, and press `Enter` (`Esc` cancels). Renaming is undoable with `⌘Z`, and the title is used as the default export filename.
 - **Press `T` to jump to a Timeline:** smoothly pans the camera to frame the block and its attached track (zoomed no closer than 100%). With multiple `Timeline` blocks, pressing `T` cycles through them in creation order.
 - **Add another `Timeline` block:** `⌘T`, **File → Add Timeline**, or right-click empty canvas → **Add Timeline**.
-- **Attach a track:** drag a clip to the right edge of the block — it snaps flush (pink line). Everything connected to that clip (end-to-end chain to the right plus stacked clips above/below) becomes that timeline's sequence.
+- **Attach a track:** drag a clip to the right edge of the block — it snaps flush (pink line). Clips placed within the timeline's track corridor (including stacked layers above/below and clips after horizontal gaps, up to any subsequent `Timeline` block) belong to that timeline's sequence for preview and export.
 - Moving the `Timeline` block **moves its entire attached sequence with it**. A `Timeline` block cannot be trimmed or split.
 - **Export:** `⌘E`, **File → Export Timeline…**, or right-click the block → **Export…**. Saves an `.mp4` (H.264/AAC) with a progress dialog and Cancel button, then reveals the exported file in Finder.
 - Time `0` of the exported video is the right edge of the `Timeline` block. Stacked clips export just as they preview: top clip visible, all audio tracks mixed. Output resolution matches the first clip (others are letterboxed/pillarboxed to fit); frame rate comes from project settings.
 - **Clicking a `Timeline` block** places the playhead at time `0` of its track (and updates the floating preview if open).
 - **Play timeline from start:** select the `Timeline` block and press `Space`.
-- **Automatic height & persistent ruler:** the block automatically stretches vertically to cover all attached layers and its top ruler. The timeline ruler stays visible from time `0` to the end of the sequence even when zoomed far out.
+- **Automatic height & persistent ruler:** the block automatically stretches vertically to cover all attached layers and its top ruler while keeping Layer `0`'s baseline anchored. The timeline ruler stays visible from time `0` to the end of the sequence even when zoomed far out.
 
 ## Layers (Stacked Clips)
 
@@ -160,8 +160,38 @@ Exit group editing with `Esc` or by clicking outside the group.
 ## Undo & Redo
 
 - **`⌘Z`** to undo, **`⇧⌘Z`** to redo. The Edit menu shows the action name.
-- Undoable actions: import, move, resize height, trim, razor cut, delete, detach/merge audio, group/ungroup, group color, timeline rename.
+- Undoable actions: import, subclip creation, move/place, resize height, trim, razor cut, delete, ripple delete, close gaps, timeline assembly, detach/merge audio, group/ungroup, group color, timeline rename, transcription, and grouped AI transactions.
+- **AI Transactions:** multi-step MCP edits run inside `batch` or `begin_transaction` / `commit_transaction` collapse into a single `⌘Z` step so you can revert an entire AI pass at once.
 - Excluded from history: selection, playhead position, zoom, and canvas pan.
+
+## Projects (`.cutboard`)
+
+- Projects are saved as JSON `.cutboard` files preserving exact item UUIDs, trims, custom heights, linked/detached audio, groups, subtitles, timeline baselines, settings, and camera position.
+- Open a `.cutboard` file from Finder, CLI (`open -a build/Cutboard.app /path/to/project.cutboard`), or headlessly via MCP (`save_project`, `open_project`).
+
+## MCP Server & AI Editing
+
+Cutboard ships a built-in stdio MCP server inside the app binary (`build/Cutboard.app/Contents/MacOS/Cutboard --mcp`) that communicates with the running `Cutboard.app` over the Unix domain socket `~/Library/Application Support/Cutboard/mcp.sock`.
+
+### Semantic Layer Model
+AI agents do not need to compute pixel coordinates (`1 second = 16 world units`) or video/audio clip heights manually:
+- **Layer `0`:** primary track aligned with the `Timeline` block baseline.
+- **Layers `+1`, `+2`, …:** stacked flush above Layer `0` (higher layers visually override lower layers in preview and export — ideal for B-roll and overlays).
+- **Layers `-1`, `-2`, …:** stacked flush below Layer `0` (ideal for music beds, SFX, and detached dialogue; all attached audio mixes together).
+
+### Available MCP Tools (34)
+
+| Category | Tools |
+|---|---|
+| **Inspection & Camera** | `get_state` (includes `project_path`, `is_document_edited`, and per-clip `timeline_id` / `layer` / `timeline_start_seconds`), `select_items`, `zoom_to_fit` |
+| **Media & Non-Destructive Subclips** | `import_media`, `import_fcpxml`, `create_subclip` (extract `[start, end]` or clone from `source_id`/`path` without modifying the source; supports `mute_audio`, `audio_only`, and semantic placement) |
+| **Declarative Assembly & Placement** | `add_timeline`, `rename_timeline`, `assemble_timeline` (`create` / `replace` / `append` multi-layer sequences in one Undo step with frame quantization), `place_clip` (`timeline_id` + `layer` + `at_seconds`, `after_item_id`, `before_item_id`, `above_item_id`, `below_item_id`), `move_items` |
+| **Clip & Ripple Editing** | `split_clip`, `trim_clip`, `delete_items`, `ripple_delete` (by clip IDs or `[start_seconds, end_seconds]` range with auto-split on straddling clips), `close_gaps` (per-layer or whole-timeline while preserving B-roll sync) |
+| **Audio & Groups** | `detach_audio`, `merge_audio`, `group_items`, `ungroup_items` |
+| **Transactional Undo** | `begin_transaction`, `commit_transaction`, `rollback_transaction`, `batch` (atomic rollback on error by default), `undo`, `redo` |
+| **Project Checkpoints** | `save_project`, `open_project` |
+| **Vision & Speech** | `render_contact_sheet`, `transcribe_clip`, `list_whisper_models`, `download_whisper_model` |
+| **Settings & Export** | `set_project_settings`, `export_timeline` |
 
 ## Copy & Paste
 
