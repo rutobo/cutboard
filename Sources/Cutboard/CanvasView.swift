@@ -17,8 +17,8 @@ final class CanvasView: NSView {
 
     var scale: CGFloat = 1
     var offset: CGPoint = .zero
-    private let minScale: CGFloat = 0.02
-    private let maxScale: CGFloat = 64
+    let minScale: CGFloat = 0.02
+    let maxScale: CGFloat = 64
 
     // MARK: Content
 
@@ -28,9 +28,20 @@ final class CanvasView: NSView {
 
     let worldLayer = CALayer()
     private let overlayLayer = CALayer()
+    private let markerOverlayLayer = CALayer()
     var labels: [UUID: CATextLayer] = [:]
     private let selectionOutline = CAShapeLayer()
+    private let aiHighlightOutline = CAShapeLayer()
     private let hoverOutline = CAShapeLayer()
+    private let aiBadgeLayer = CALayer()
+    private let aiBadgeDot = CALayer()
+    private let aiBadgeText = CATextLayer()
+    private var aiHighlightedIDs: Set<UUID> = []
+    private var aiHighlightClearTask: Task<Void, Never>?
+    private var aiBadgeHideTask: Task<Void, Never>?
+    private var activeMCPTools: [String] = []
+    private var lastAIStatusText: String?
+    var mcpTopLevelDepth: Int = 0
     private let zoomBadge = CATextLayer()
     private let hintLayer = CATextLayer()
     private let dropHighlight = CALayer()
@@ -40,6 +51,7 @@ final class CanvasView: NSView {
     private let clipSnapDistance: CGFloat = 10
     private var infoPopover: NSPopover?
     private var previewPanel: PreviewPanel?
+    private var transcriptPanel: TranscriptPanel?
     var currentProjectURL: URL?
 
     /// Pinned yellow line (playhead): clip and time within it.
@@ -98,12 +110,14 @@ final class CanvasView: NSView {
         var name: String
         var members: Set<UUID>
         var colorIndex: Int
+        var note: String?
 
-        init(id: UUID = UUID(), name: String, members: Set<UUID>, colorIndex: Int = 0) {
+        init(id: UUID = UUID(), name: String, members: Set<UUID>, colorIndex: Int = 0, note: String? = nil) {
             self.id = id
             self.name = name
             self.members = members
             self.colorIndex = colorIndex
+            self.note = note
         }
     }
     var groups: [CanvasGroup] = []
@@ -124,6 +138,10 @@ final class CanvasView: NSView {
         let audio: LinkedAudio?
         /// Clip subtitles (timecodes in source-file seconds).
         let subtitles: [TranscriptSegment]
+        /// Clip markers (timecodes in source-file seconds).
+        let markers: [ClipMarker]
+        /// Optional free-form note attached to the clip.
+        let note: String?
         /// Base Y coordinate of a Timeline block (0 for clips).
         let timelineBaseY: CGFloat
         /// Track corridor bounds for a Timeline block (0 for clips).
@@ -272,7 +290,19 @@ final class CanvasView: NSView {
         selectionOutline.lineWidth = 1.5
         hoverOutline.lineWidth = 1.5
         hoverOutline.strokeColor = accent.withAlphaComponent(0.8).cgColor
+        aiHighlightOutline.fillColor = nil
+        aiHighlightOutline.strokeColor = NSColor(calibratedRed: 0.16, green: 0.84, blue: 0.78, alpha: 0.92).cgColor
+        aiHighlightOutline.lineWidth = 2.5
+        aiHighlightOutline.shadowColor = NSColor(calibratedRed: 0.16, green: 0.84, blue: 0.78, alpha: 0.85).cgColor
+        aiHighlightOutline.shadowOpacity = 0.7
+        aiHighlightOutline.shadowRadius = 6
+        aiHighlightOutline.shadowOffset = .zero
+        aiHighlightOutline.actions = ["path": NSNull(), "hidden": NSNull()]
+        markerOverlayLayer.anchorPoint = .zero
+        markerOverlayLayer.actions = ["sublayers": NSNull(), "position": NSNull(), "bounds": NSNull()]
+        overlayLayer.addSublayer(markerOverlayLayer)
         overlayLayer.addSublayer(hoverOutline)
+        overlayLayer.addSublayer(aiHighlightOutline)
         overlayLayer.addSublayer(selectionOutline)
         snapGuide.strokeColor = NSColor.systemPink.cgColor
         snapGuide.lineWidth = 1
@@ -324,6 +354,28 @@ final class CanvasView: NSView {
         overlayLayer.addSublayer(dropHighlight)
 
         overlayLayer.addSublayer(miniPlayer.layer) // always on top
+
+        aiBadgeLayer.backgroundColor = NSColor(calibratedRed: 0.08, green: 0.11, blue: 0.14, alpha: 0.88).cgColor
+        aiBadgeLayer.cornerRadius = 12
+        aiBadgeLayer.borderWidth = 1
+        aiBadgeLayer.borderColor = NSColor(calibratedRed: 0.16, green: 0.84, blue: 0.78, alpha: 0.55).cgColor
+        aiBadgeLayer.isHidden = true
+
+        aiBadgeDot.cornerRadius = 4
+        aiBadgeDot.backgroundColor = NSColor(calibratedRed: 0.16, green: 0.84, blue: 0.78, alpha: 1).cgColor
+        aiBadgeLayer.addSublayer(aiBadgeDot)
+
+        aiBadgeText.fontSize = 11.5
+        aiBadgeText.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+        aiBadgeText.foregroundColor = NSColor.white.cgColor
+        aiBadgeText.alignmentMode = .left
+        aiBadgeLayer.addSublayer(aiBadgeText)
+
+        for l in [aiBadgeLayer, aiBadgeDot, aiBadgeText] as [CALayer] {
+            l.actions = ["position": NSNull(), "bounds": NSNull(), "hidden": NSNull(),
+                         "contents": NSNull(), "backgroundColor": NSNull(), "borderColor": NSNull()]
+        }
+        overlayLayer.addSublayer(aiBadgeLayer)
 
         for l in [worldLayer, overlayLayer, zoomBadge, hintLayer, dropHighlight] {
             l.actions = ["position": NSNull(), "bounds": NSNull(), "sublayerTransform": NSNull(),
@@ -715,12 +767,15 @@ final class CanvasView: NSView {
         zoomBadge.frame = CGRect(x: bounds.width - bw - 12, y: bounds.height - 22 - 12, width: bw, height: 22)
 
         updateGroupHeaders(scale: s)
+        updateMarkersAndNotes(scale: s)
 
         hintLayer.isHidden = items.contains { !$0.isTimeline }
         hintLayer.frame = CGRect(x: 0, y: bounds.midY + 90, width: bounds.width, height: 22) // below Timeline block
         positionRenameField()
 
         updateOutlines()
+        updateAIOverlay()
+        syncTranscriptPanelIfVisible()
     }
 
     private func makeLabel(for item: CanvasItem, scale s: CGFloat) -> CATextLayer {
@@ -731,9 +786,96 @@ final class CanvasView: NSView {
         label.contentsScale = s
         label.actions = ["position": NSNull(), "bounds": NSNull(), "contents": NSNull(),
                          "hidden": NSNull(), "foregroundColor": NSNull()]
-        overlayLayer.insertSublayer(label, below: hoverOutline)
+        overlayLayer.insertSublayer(label, below: markerOverlayLayer)
         labels[item.id] = label
         return label
+    }
+
+    private func updateMarkersAndNotes(scale s: CGFloat) {
+        noAnimation {
+            markerOverlayLayer.sublayers = nil
+            let pillFont = NSFont.systemFont(ofSize: 9.5, weight: .semibold)
+            let noteFont = NSFont.systemFont(ofSize: 9.5, weight: .medium)
+            let pillAttrs: [NSAttributedString.Key: Any] = [.font: pillFont]
+            let noteAttrs: [NSAttributedString.Key: Any] = [.font: noteFont]
+
+            for item in items where !item.isTimeline && item.state == .ready {
+                let hasNote = !(item.note?.isEmpty ?? true)
+                if item.markers.isEmpty && !hasNote { continue }
+
+                let r = toScreen(item.frame)
+                if !r.intersects(bounds) || r.width < 12 { continue }
+
+                let activeMarkers = item.markers
+                    .filter { $0.time >= item.sourceStart - 0.005 && $0.time <= item.sourceStart + item.duration + 0.005 }
+                    .sorted { $0.time < $1.time }
+
+                var lastPillMaxX: CGFloat = -.greatestFiniteMagnitude
+                for m in activeMarkers {
+                    let localSec = max(0, min(item.duration, m.time - item.sourceStart))
+                    let worldX = item.frame.minX + Timeline.width(forSeconds: localSec)
+                    let sx = worldX * scale + offset.x
+                    if sx < r.minX - 4 || sx > r.maxX + 4 { continue }
+
+                    let style = Self.colorEntry(for: m.color)
+
+                    let tick = CALayer()
+                    tick.backgroundColor = style.color.cgColor
+                    tick.frame = CGRect(x: sx - 1, y: r.minY, width: 2, height: min(r.height, 14))
+                    markerOverlayLayer.addSublayer(tick)
+
+                    let cap = CALayer()
+                    cap.backgroundColor = style.color.cgColor
+                    cap.cornerRadius = 3.5
+                    cap.frame = CGRect(x: sx - 3.5, y: r.minY + 1, width: 7, height: 7)
+                    markerOverlayLayer.addSublayer(cap)
+
+                    if r.width >= 60 && !m.label.isEmpty {
+                        let availW = r.maxX - sx - 6
+                        if availW >= 18 {
+                            let textW = (m.label as NSString).size(withAttributes: pillAttrs).width + 8
+                            let pillW = min(min(110, availW), max(18, textW))
+                            let pillX = sx + 4
+                            if pillX >= lastPillMaxX + 3 {
+                                let pill = CATextLayer()
+                                pill.string = m.label
+                                pill.font = pillFont
+                                pill.fontSize = 9.5
+                                pill.foregroundColor = style.text.cgColor
+                                pill.backgroundColor = style.color.cgColor
+                                pill.cornerRadius = 3
+                                pill.truncationMode = .end
+                                pill.alignmentMode = .center
+                                pill.contentsScale = s
+                                pill.frame = CGRect(x: pillX, y: r.minY + 2, width: pillW, height: 14)
+                                markerOverlayLayer.addSublayer(pill)
+                                lastPillMaxX = pillX + pillW
+                            }
+                        }
+                    }
+                }
+
+                if let note = item.note, !note.isEmpty, r.width >= 36 {
+                    let maxW = min(120, r.width - 10)
+                    if maxW >= 18 {
+                        let textW = (note as NSString).size(withAttributes: noteAttrs).width + 8
+                        let bw = min(maxW, max(20, textW))
+                        let badge = CATextLayer()
+                        badge.string = note
+                        badge.font = noteFont
+                        badge.fontSize = 9.5
+                        badge.foregroundColor = NSColor.white.cgColor
+                        badge.backgroundColor = NSColor(white: 0, alpha: 0.68).cgColor
+                        badge.cornerRadius = 3
+                        badge.truncationMode = .end
+                        badge.alignmentMode = .center
+                        badge.contentsScale = s
+                        badge.frame = CGRect(x: r.maxX - bw - 4, y: r.maxY - 17, width: bw, height: 14)
+                        markerOverlayLayer.addSublayer(badge)
+                    }
+                }
+            }
+        }
     }
 
     private func updateOutlines() {
@@ -748,6 +890,14 @@ final class CanvasView: NSView {
                 sel.addRoundedRect(in: r, cornerWidth: cr, cornerHeight: cr)
             }
             selectionOutline.path = sel
+
+            let aiPath = CGMutablePath()
+            for item in items where aiHighlightedIDs.contains(item.id) {
+                let r = toScreen(item.visualFrame).insetBy(dx: -1.5, dy: -1.5)
+                let cr = min(objectCornerRadius + 1.5, r.width / 2, r.height / 2)
+                aiPath.addRoundedRect(in: r, cornerWidth: cr, cornerHeight: cr)
+            }
+            aiHighlightOutline.path = aiPath
 
             if let id = hoveredID, !selection.contains(id), let item = item(with: id) {
                 let r = toScreen(item.visualFrame).insetBy(dx: -0.75, dy: -0.75)
@@ -1326,6 +1476,7 @@ final class CanvasView: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
+        clearAIHighlights()
         stopCameraAnimation()
         window?.makeFirstResponder(self)
         let p = location(event)
@@ -1714,6 +1865,281 @@ final class CanvasView: NSView {
         }
     }
 
+    // MARK: - AI Activity HUD & Highlights
+
+    func beginMCPActivity(tool: String) {
+        activeMCPTools.append(tool)
+        aiBadgeHideTask?.cancel()
+        aiBadgeHideTask = nil
+        noAnimation { updateAIOverlay() }
+    }
+
+    func endMCPActivity(tool: String, touchedIDs: Set<UUID>) {
+        if let idx = activeMCPTools.lastIndex(of: tool) {
+            activeMCPTools.remove(at: idx)
+        }
+        if !touchedIDs.isEmpty {
+            let existingIDs = Set(items.map(\.id))
+            aiHighlightedIDs.formUnion(touchedIDs)
+            aiHighlightedIDs.formIntersection(existingIDs)
+            aiHighlightClearTask?.cancel()
+            aiHighlightClearTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(5.0))
+                guard !Task.isCancelled, let self else { return }
+                self.aiHighlightedIDs.removeAll()
+                self.aiHighlightClearTask = nil
+                self.noAnimation { self.updateOutlines() }
+            }
+            lastAIStatusText = "AI · \(tool) (\(touchedIDs.count) \(touchedIDs.count == 1 ? "item" : "items"))"
+        }
+        if activeMCPTools.isEmpty {
+            if activeTransaction != nil {
+                aiBadgeHideTask?.cancel()
+                aiBadgeHideTask = nil
+            } else if lastAIStatusText != nil {
+                aiBadgeHideTask?.cancel()
+                aiBadgeHideTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .seconds(3.5))
+                    guard !Task.isCancelled, let self else { return }
+                    self.lastAIStatusText = nil
+                    self.aiBadgeHideTask = nil
+                    self.noAnimation { self.updateAIOverlay() }
+                }
+            }
+        }
+        noAnimation {
+            updateAIOverlay()
+            updateOutlines()
+        }
+    }
+
+    func clearAIHighlights() {
+        aiHighlightClearTask?.cancel()
+        aiHighlightClearTask = nil
+        guard !aiHighlightedIDs.isEmpty else { return }
+        aiHighlightedIDs.removeAll()
+        noAnimation { updateOutlines() }
+    }
+
+    private func updateAIOverlay() {
+        let s = window?.backingScaleFactor ?? 2
+        let text: String?
+        let isTransactionIdle: Bool
+        if let currentTool = activeMCPTools.last {
+            text = "AI · \(currentTool)"
+            isTransactionIdle = false
+        } else if let tx = activeTransaction {
+            text = "AI · editing (\(tx.name))"
+            isTransactionIdle = true
+        } else if let status = lastAIStatusText {
+            text = status
+            isTransactionIdle = false
+        } else {
+            text = nil
+            isTransactionIdle = false
+        }
+
+        guard let badgeString = text, bounds.width > 120 else {
+            aiBadgeLayer.isHidden = true
+            return
+        }
+
+        let teal = NSColor(calibratedRed: 0.16, green: 0.84, blue: 0.78, alpha: 1)
+        let amber = NSColor(calibratedRed: 0.98, green: 0.72, blue: 0.20, alpha: 1)
+        let dotColor = isTransactionIdle ? amber : teal
+        aiBadgeDot.backgroundColor = dotColor.cgColor
+        aiBadgeLayer.borderColor = dotColor.withAlphaComponent(0.55).cgColor
+
+        let font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+        let textSize = (badgeString as NSString).size(withAttributes: [.font: font])
+        let padLeft: CGFloat = 10
+        let dotSize: CGFloat = 8
+        let dotGap: CGFloat = 7
+        let padRight: CGFloat = 12
+        let badgeH: CGFloat = 24
+        let badgeW = min(bounds.width - 24, ceil(padLeft + dotSize + dotGap + textSize.width + padRight))
+        let badgeX = ((bounds.width - badgeW) / 2).rounded()
+        let badgeY: CGFloat = 38
+
+        aiBadgeLayer.isHidden = false
+        aiBadgeLayer.frame = CGRect(x: badgeX, y: badgeY, width: badgeW, height: badgeH)
+        aiBadgeDot.frame = CGRect(x: padLeft, y: (badgeH - dotSize) / 2, width: dotSize, height: dotSize)
+        aiBadgeText.contentsScale = s
+        aiBadgeText.string = badgeString
+        let textH = ceil(textSize.height)
+        aiBadgeText.frame = CGRect(
+            x: padLeft + dotSize + dotGap,
+            y: ((badgeH - textH) / 2).rounded(),
+            width: max(0, badgeW - (padLeft + dotSize + dotGap + padRight)),
+            height: textH
+        )
+    }
+
+    // MARK: - Timeline transcript panel
+
+    var isTranscriptPanelVisible: Bool { transcriptPanel?.isVisible == true }
+
+    @objc func toggleTranscriptPanel(_ sender: Any?) {
+        if isTranscriptPanelVisible {
+            closeTranscriptPanel()
+        } else {
+            showTranscriptPanel(timelineID: nil)
+        }
+    }
+
+    func showTranscriptPanel(timelineID: UUID? = nil) {
+        let panel: TranscriptPanel
+        if let existing = transcriptPanel {
+            panel = existing
+        } else {
+            let created = TranscriptPanel()
+            created.onSelectEntry = { [weak self] entry in
+                self?.focusTranscriptEntry(entry)
+            }
+            transcriptPanel = created
+            panel = created
+        }
+        syncTranscriptPanelIfVisible(selectedTimelineID: timelineID, force: true)
+        panel.orderFront(nil)
+    }
+
+    func closeTranscriptPanel() {
+        transcriptPanel?.close()
+    }
+
+    private func focusTranscriptEntry(_ entry: TranscriptPanelEntry) {
+        guard let clip = item(with: entry.clipID) else { return }
+        if miniPlayer.isPlaying || playbackTask != nil {
+            stopPlayback()
+        }
+        selection = [clip.id]
+        let localTime = max(0, min(clip.duration, entry.sourceStart - clip.sourceStart))
+        playhead = (itemID: clip.id, time: localTime)
+        noAnimation {
+            updateOverlay()
+            updatePlayheadLines()
+        }
+        refreshActiveSubtitle(item: clip, localTime: localTime)
+
+        if clip.kind == .video, isPreviewVisible, !miniPlayer.isPlaying, playbackTask == nil {
+            if let owner = ownerTimeline(of: clip) {
+                let x0 = owner.frame.maxX
+                let end = attachedClips(to: owner).map(\.frame.maxX).max() ?? x0
+                let tlOffset = Double((clip.frame.minX - x0) / Timeline.secondWidth)
+                miniPlayer.showFrame(
+                    item: clip,
+                    sourceTime: clip.sourceStart + localTime,
+                    cursor: viewCenter,
+                    bounds: bounds,
+                    displayOffset: tlOffset - clip.sourceStart,
+                    displayTotal: Double((end - x0) / Timeline.secondWidth)
+                )
+            } else {
+                miniPlayer.showFrame(
+                    item: clip,
+                    sourceTime: clip.sourceStart + localTime,
+                    cursor: viewCenter,
+                    bounds: bounds,
+                    displayOffset: -clip.sourceStart,
+                    displayTotal: clip.duration
+                )
+            }
+        }
+
+        let screenRect = toScreen(clip.frame)
+        if !bounds.insetBy(dx: 40, dy: 40).intersects(screenRect) {
+            animateCamera(
+                toScale: max(scale, 0.5),
+                center: CGPoint(x: clip.frame.midX, y: clip.frame.midY),
+                duration: 0.3
+            )
+        }
+    }
+
+    func syncTranscriptPanelIfVisible(selectedTimelineID: UUID? = nil, force: Bool = false) {
+        guard force || isTranscriptPanelVisible || selectedTimelineID != nil,
+              let panel = transcriptPanel else { return }
+
+        let blocks = items.filter(\.isTimeline).sorted {
+            if abs($0.frame.minY - $1.frame.minY) > 1 { return $0.frame.minY < $1.frame.minY }
+            return $0.frame.minX < $1.frame.minX
+        }
+
+        var timelineModels: [TranscriptPanelTimeline] = []
+        for block in blocks {
+            let x0 = block.frame.maxX
+            let attached = attachedClips(to: block)
+            let maxX = attached.map(\.frame.maxX).max() ?? x0
+            let tlDuration = max(0, Double((maxX - x0) / Timeline.secondWidth))
+
+            let sortedClips = attached
+                .filter { $0.state == .ready && !$0.subtitles.isEmpty }
+                .sorted { a, b in
+                    let sa = Double((a.frame.minX - x0) / Timeline.secondWidth)
+                    let sb = Double((b.frame.minX - x0) / Timeline.secondWidth)
+                    if abs(sa - sb) > 0.001 { return sa < sb }
+                    return inferLayer(of: a, on: block) < inferLayer(of: b, on: block)
+                }
+
+            var entries: [TranscriptPanelEntry] = []
+            for clip in sortedClips {
+                let clipTlStart = Double((clip.frame.minX - x0) / Timeline.secondWidth)
+                let activeStart = clip.sourceStart
+                let activeEnd = clip.sourceStart + clip.duration
+                let layer = inferLayer(of: clip, on: block)
+                let activeMarkers = clip.markers.filter {
+                    $0.time >= activeStart - 0.005 && $0.time <= activeEnd + 0.005
+                }
+
+                let activeSegments = clip.subtitles.filter {
+                    $0.end > activeStart + 0.001 && $0.start < activeEnd - 0.001
+                }
+                for (idx, seg) in activeSegments.enumerated() {
+                    let text = seg.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !text.isEmpty else { continue }
+                    let clampedSrcStart = max(activeStart, seg.start)
+                    let clampedSrcEnd = min(activeEnd, seg.end)
+                    let tlStart = max(0, clipTlStart + (clampedSrcStart - activeStart))
+                    let tlEnd = max(tlStart, clipTlStart + (clampedSrcEnd - activeStart))
+                    let markerLabels = activeMarkers
+                        .filter { $0.time >= clampedSrcStart - 0.25 && $0.time <= clampedSrcEnd + 0.25 }
+                        .map(\.label)
+                    entries.append(TranscriptPanelEntry(
+                        id: "\(clip.id.uuidString)_\(Int(clampedSrcStart * 1000))_\(idx)",
+                        clipID: clip.id,
+                        clipName: clip.name,
+                        layer: layer,
+                        timelineStart: tlStart,
+                        timelineEnd: tlEnd,
+                        sourceStart: clampedSrcStart,
+                        sourceEnd: clampedSrcEnd,
+                        text: text,
+                        markerLabels: markerLabels
+                    ))
+                }
+            }
+
+            entries.sort {
+                if abs($0.timelineStart - $1.timelineStart) > 0.001 { return $0.timelineStart < $1.timelineStart }
+                return $0.layer < $1.layer
+            }
+
+            timelineModels.append(TranscriptPanelTimeline(
+                id: block.id,
+                name: block.name,
+                duration: tlDuration,
+                entries: entries
+            ))
+        }
+
+        let activeClipID = playhead?.itemID ?? (selection.count == 1 ? selection.first : nil)
+        panel.update(
+            timelines: timelineModels,
+            selectedTimelineID: selectedTimelineID,
+            activeClipID: activeClipID
+        )
+    }
+
     // MARK: - Timeline block & export
 
     /// Clips attached to the right side of the block using the Corridor Fixpoint Algorithm.
@@ -1956,7 +2382,7 @@ final class CanvasView: NSView {
     }
 
     /// Smooth camera fly-to: scale interpolates logarithmically, center linearly in world space.
-    private func animateCamera(toScale s1: CGFloat, center c1: CGPoint, duration: Double = 0.4) {
+    func animateCamera(toScale s1: CGFloat, center c1: CGPoint, duration: Double = 0.4) {
         stopCameraAnimation()
         let s0 = scale
         let c0 = toWorld(viewCenter)
@@ -2058,6 +2484,8 @@ final class CanvasView: NSView {
                 title: $0.isTimeline ? $0.title : "",
                 audio: $0.audio,
                 subtitles: $0.subtitles,
+                markers: $0.markers,
+                note: $0.note,
                 timelineBaseY: $0.isTimeline ? $0.timelineBaseY : 0,
                 trackEnvelopeTop: $0.isTimeline ? $0.trackEnvelopeTop : 0,
                 trackEnvelopeBottom: $0.isTimeline ? $0.trackEnvelopeBottom : 0,
@@ -2134,6 +2562,8 @@ final class CanvasView: NSView {
             if st.ready, item.state == .ready {
                 item.audio = st.audio
                 item.subtitles = st.subtitles
+                item.markers = st.markers
+                item.note = st.note
                 item.trackLayer = st.trackLayer
                 item.restore(sourceStart: st.sourceStart, duration: st.duration, frame: st.frame)
             } else {
@@ -2146,6 +2576,8 @@ final class CanvasView: NSView {
                 } else {
                     item.frame.origin = st.frame.origin
                     item.subtitles = st.subtitles
+                    item.markers = st.markers
+                    item.note = st.note
                     item.trackLayer = st.trackLayer
                 }
             }
@@ -2268,7 +2700,7 @@ final class CanvasView: NSView {
     }
 
     /// Group colors: (name, fill, text color).
-    private static let groupPalette: [(name: String, color: NSColor, text: NSColor)] = [
+    static let groupPalette: [(name: String, color: NSColor, text: NSColor)] = [
         ("Gray", NSColor(calibratedWhite: 0.36, alpha: 1), .white),
         ("Red", NSColor(calibratedRed: 0.80, green: 0.28, blue: 0.27, alpha: 1), .white),
         ("Orange", NSColor(calibratedRed: 0.88, green: 0.52, blue: 0.20, alpha: 1), .white),
@@ -2279,6 +2711,32 @@ final class CanvasView: NSView {
         ("Purple", NSColor(calibratedRed: 0.55, green: 0.38, blue: 0.80, alpha: 1), .white),
         ("Pink", NSColor(calibratedRed: 0.80, green: 0.38, blue: 0.60, alpha: 1), .white),
     ]
+
+    static func groupColorIndex(for nameOrIndex: Any?) -> Int? {
+        guard let raw = nameOrIndex else { return nil }
+        if let name = raw as? String {
+            let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return groupPalette.firstIndex { $0.name.lowercased() == trimmed }
+        }
+        if let n = raw as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() {
+            let d = n.doubleValue
+            if d.isFinite && d.rounded() == d {
+                let idx = Int(d)
+                if idx >= 0 && idx < groupPalette.count { return idx }
+            }
+        }
+        if let idx = raw as? Int, idx >= 0 && idx < groupPalette.count {
+            return idx
+        }
+        return nil
+    }
+
+    static func colorEntry(for name: String) -> (name: String, color: NSColor, text: NSColor) {
+        if let idx = groupColorIndex(for: name) {
+            return groupPalette[idx]
+        }
+        return groupPalette[3]
+    }
 
     private static func swatch(_ color: NSColor) -> NSImage {
         NSImage(size: NSSize(width: 12, height: 12), flipped: false) { rect in
@@ -2342,7 +2800,11 @@ final class CanvasView: NSView {
             header.layer.backgroundColor = style.color.cgColor
             header.layer.borderWidth = isSelected ? 1.5 : 0
             header.text.contentsScale = s
-            header.text.string = isEditing ? "\(g.name) · editing (Esc to exit)" : g.name
+            if let note = g.note, !note.isEmpty {
+                header.text.string = isEditing ? "\(g.name) · editing (Esc to exit)" : "\(g.name) — \(note)"
+            } else {
+                header.text.string = isEditing ? "\(g.name) · editing (Esc to exit)" : g.name
+            }
             header.text.foregroundColor = style.text.cgColor
             header.text.frame = CGRect(x: 8, y: (r.height - 14) / 2, width: max(r.width - 16, 0), height: 14)
             header.text.isHidden = r.width < 40
@@ -2522,6 +2984,7 @@ final class CanvasView: NSView {
             worldLayer.sublayers?.forEach { $0.removeFromSuperlayer() }
             for label in labels.values { label.removeFromSuperlayer() }
             for header in groupHeaders.values { header.layer.removeFromSuperlayer() }
+            markerOverlayLayer.sublayers?.forEach { $0.removeFromSuperlayer() }
         }
         labels.removeAll()
         groupHeaders.removeAll()
@@ -2534,6 +2997,7 @@ final class CanvasView: NSView {
         hoveredID = nil
         hoveredEdge = nil
         playhead = nil
+        clearAIHighlights()
         refreshActiveSubtitle(item: nil, localTime: 0)
     }
 
@@ -2599,7 +3063,9 @@ final class CanvasView: NSView {
                 duration: item.duration,
                 audio: audio,
                 subtitles: item.subtitles.isEmpty ? nil : item.subtitles,
-                timelineBaseY: item.isTimeline ? Double(item.timelineBaseY) : nil
+                timelineBaseY: item.isTimeline ? Double(item.timelineBaseY) : nil,
+                markers: item.markers.isEmpty ? nil : item.markers,
+                note: (item.note?.isEmpty ?? true) ? nil : item.note
             )
         }
         let savedGroups = groups.map {
@@ -2607,7 +3073,8 @@ final class CanvasView: NSView {
                 id: $0.id,
                 name: $0.name,
                 members: $0.members.sorted { $0.uuidString < $1.uuidString },
-                colorIndex: $0.colorIndex
+                colorIndex: $0.colorIndex,
+                note: ($0.note?.isEmpty ?? true) ? nil : $0.note
             )
         }
         let project = CutboardProjectFile(
@@ -2716,9 +3183,13 @@ final class CanvasView: NSView {
                     }
                     item.restore(sourceStart: s.sourceStart, duration: s.duration, frame: savedRect)
                     item.subtitles = s.subtitles ?? []
+                    item.markers = s.markers ?? []
+                    item.note = s.note
                 } else {
                     item.frame = savedRect
                     item.subtitles = s.subtitles ?? []
+                    item.markers = s.markers ?? []
+                    item.note = s.note
                 }
 
             default:
@@ -2747,7 +3218,7 @@ final class CanvasView: NSView {
         groups = project.groups.compactMap { g in
             let validMembers = Set(g.members.filter { registry[$0] != nil })
             guard !validMembers.isEmpty else { return nil }
-            return CanvasGroup(id: g.id, name: g.name, members: validMembers, colorIndex: g.colorIndex)
+            return CanvasGroup(id: g.id, name: g.name, members: validMembers, colorIndex: g.colorIndex, note: g.note)
         }
         var maxGroupNum = groups.count
         for g in groups {

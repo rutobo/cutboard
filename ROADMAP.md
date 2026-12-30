@@ -48,14 +48,14 @@ The spatial canvas remains the core foundation — it is Cutboard's biggest adva
 
 ---
 
-## Phase 4 — Spatial AI ↔ Human Dialogue (Human-in-the-Loop UX)
+## Phase 4 — Spatial AI ↔ Human Dialogue (Human-in-the-Loop UX) ✅
 *Goal: make the agent's decisions transparent on the canvas and make manual review and surgical tweaks effortless.*
 
-- **Canvas & clip markers/notes:** let the agent label zones and groups ("Best Takes", "Rejects", "B-roll") and attach color-coded markers to clip timecodes ("stumble", "strong quote", "alternate take above").
-- **Visual organization & camera control via MCP:** `set_group_color`, `focus_items` (smoothly frame what the agent just built).
-- **Selection-aware context (`get_selection_context`):** the human selects a rough section or places the playhead and asks the external agent to rework just that segment — the agent immediately receives the selected clips, neighbors, and surrounding transcript.
-- **Agent activity visibility in UI:** subtle indicator when an external MCP client is modifying the canvas, plus temporary highlighting of clips created or touched in the latest AI pass.
-- **Optional timeline transcript panel:** a text view of the assembled timeline next to the canvas so humans can quickly read and verify spoken narrative flow without clicking through dozens of tiles.
+- [x] **Canvas & clip markers/notes (`add_marker`, `remove_marker`, `list_markers`, `set_clip_note`):** color-coded markers pinned to clip source timecodes (rendered directly on clips with non-overlapping pills), clip notes, and group notes — all Undoable and persisted in `.cutboard` projects.
+- [x] **Visual organization & camera control via MCP (`set_group_color`, `focus_items`):** set group color/name/note in one call and smoothly fly the camera to frame clips, groups, or timelines + attached tracks.
+- [x] **Selection-aware context (`get_selection_context`):** returns the user's selected clips/groups, playhead state, active timeline, previous/next same-layer neighbors, overlapping other-layer clips, markers, and surrounding word-level transcript in a single call.
+- [x] **Agent activity visibility in UI:** live translucent AI activity HUD pill at the top of the canvas (active MCP tool, open transaction state, recent edit summary) plus a temporary glowing teal highlight outline on items created or modified in the latest AI pass.
+- [x] **Optional timeline transcript panel (`Timeline Transcript`, `⇧⌘T`, `toggle_transcript_panel`):** floating dark panel with timeline switcher, live search filter, copy-script button, marker flags, and click-to-jump playhead/camera sync.
 
 ---
 

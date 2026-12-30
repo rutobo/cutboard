@@ -61,6 +61,8 @@ enum MainMenu {
         view.addItem(.separator())
         view.addItem(withTitle: "Floating Preview", action: #selector(CanvasView.togglePreview(_:)), keyEquivalent: "p")
             .keyEquivalentModifierMask = [.command, .shift]
+        view.addItem(withTitle: "Timeline Transcript", action: #selector(CanvasView.toggleTranscriptPanel(_:)), keyEquivalent: "t")
+            .keyEquivalentModifierMask = [.command, .shift]
         view.addItem(.separator())
         view.addItem(withTitle: "Enter Full Screen", action: #selector(NSWindow.toggleFullScreen(_:)), keyEquivalent: "f")
             .keyEquivalentModifierMask = [.command, .control]

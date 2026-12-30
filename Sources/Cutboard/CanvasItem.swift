@@ -48,6 +48,12 @@ final class CanvasItem {
     /// Subtitles (timecodes in source-file seconds — stay in sync across splits and trims).
     var subtitles: [TranscriptSegment] = []
 
+    /// Named markers anchored in source-file seconds (stay in sync across splits and trims).
+    var markers: [ClipMarker] = []
+
+    /// Optional free-form note attached to the clip.
+    var note: String? = nil
+
     /// Subtitle text at `localTime` (seconds from the start of the clip).
     func subtitleText(atClipTime localTime: Double) -> String? {
         guard !subtitles.isEmpty else { return nil }
@@ -218,6 +224,8 @@ final class CanvasItem {
         // Right piece keeps the same audio, shifted so time 0 aligns with the cut point.
         audio = parent.audio?.shifted(by: sourceStart - parent.sourceStart)
         subtitles = parent.subtitles
+        markers = parent.markers
+        note = parent.note
         trackLayer = parent.trackLayer
         setupLayer()
         if kind == .audio { styleAsAudio() }
@@ -313,6 +321,8 @@ final class CanvasItem {
             thumbOrder = donor.thumbOrder
         }
         subtitles = donor.subtitles
+        markers = sourceFromPath ? [] : donor.markers
+        note = sourceFromPath ? nil : donor.note
         setupLayer()
         if resolvedKind == .audio {
             styleAsAudio()

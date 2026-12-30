@@ -1,6 +1,25 @@
 import Foundation
 import CoreGraphics
 
+/// A named, color-coded marker anchored to a clip in source-file seconds.
+struct ClipMarker: Codable, Equatable {
+    var id: UUID
+    /// Source-file seconds (stays in sync across splits and trims).
+    var time: Double
+    var label: String
+    var note: String?
+    /// Lowercase palette name: gray, red, orange, yellow, green, teal, blue, purple, pink.
+    var color: String
+
+    init(id: UUID = UUID(), time: Double, label: String, note: String? = nil, color: String = "yellow") {
+        self.id = id
+        self.time = time
+        self.label = label
+        self.note = note
+        self.color = color
+    }
+}
+
 /// Cutboard project save format (`.cutboard`, JSON).
 struct CutboardProjectFile: Codable {
     struct Rect: Codable {
@@ -44,6 +63,8 @@ struct CutboardProjectFile: Codable {
         var audio: AudioLink?
         var subtitles: [TranscriptSegment]?
         var timelineBaseY: Double?
+        var markers: [ClipMarker]?
+        var note: String?
     }
 
     struct Group: Codable {
@@ -51,6 +72,7 @@ struct CutboardProjectFile: Codable {
         var name: String
         var members: [UUID]
         var colorIndex: Int
+        var note: String?
     }
 
     var version: Int = 1

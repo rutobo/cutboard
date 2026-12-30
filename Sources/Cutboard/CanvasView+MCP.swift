@@ -27,6 +27,33 @@ extension CanvasView {
     }
 
     func handleMCPTool(name: String, args: [String: Any]) async -> Result<[String: Any], MCPError> {
+        if mcpTopLevelDepth > 0 {
+            return await dispatchMCPTool(name: name, args: args)
+        }
+        let beforeSnap = snapshot()
+        beginMCPActivity(tool: name)
+        mcpTopLevelDepth += 1
+        defer { mcpTopLevelDepth -= 1 }
+
+        let result = await dispatchMCPTool(name: name, args: args)
+
+        let beforeByID = Dictionary(uniqueKeysWithValues: beforeSnap.items.map { ($0.id, $0) })
+        let afterItems = snapshot().items
+        var touchedIDs = Set<UUID>()
+        for st in afterItems {
+            if let prev = beforeByID[st.id] {
+                if prev != st {
+                    touchedIDs.insert(st.id)
+                }
+            } else {
+                touchedIDs.insert(st.id)
+            }
+        }
+        endMCPActivity(tool: name, touchedIDs: touchedIDs)
+        return result
+    }
+
+    private func dispatchMCPTool(name: String, args: [String: Any]) async -> Result<[String: Any], MCPError> {
         if activeTransaction != nil && name != "commit_transaction" && name != "rollback_transaction" {
             resetTransactionTimeout()
         }
@@ -816,7 +843,7 @@ extension CanvasView {
                 groups[idx].name = customName
                 noAnimation { updateOverlay() }
             }
-            let group = groups.last.map { ["id": $0.id.uuidString, "name": $0.name, "members": $0.members.map(\.uuidString).sorted()] }
+            let group = groups.last.map { mcpGroup($0) }
             return .success(["group": group ?? NSNull()])
 
         case "ungroup_items":
@@ -1163,6 +1190,48 @@ extension CanvasView {
 
         case "inspect_cuts":
             return await mcpInspectCuts(args)
+
+        case "add_marker":
+            return mcpAddMarker(args)
+
+        case "remove_marker":
+            return mcpRemoveMarker(args)
+
+        case "list_markers":
+            return mcpListMarkers(args)
+
+        case "set_clip_note":
+            return mcpSetClipNote(args)
+
+        case "set_group_color":
+            return mcpSetGroupColor(args)
+
+        case "focus_items":
+            return mcpFocusItems(args)
+
+        case "get_selection_context":
+            return mcpGetSelectionContext(args)
+
+        case "toggle_transcript_panel":
+            let visibleArg = boolArg(args, "visible")
+            var targetTimelineID: UUID?
+            if let rawTL = args["timeline_id"] as? String, !rawTL.isEmpty {
+                guard let uuid = UUID(uuidString: rawTL),
+                      let block = item(with: uuid), block.isTimeline else {
+                    return .failure(.init(message: "Timeline block not found: \(rawTL)"))
+                }
+                targetTimelineID = uuid
+            }
+            let shouldShow = visibleArg ?? !isTranscriptPanelVisible
+            if shouldShow {
+                showTranscriptPanel(timelineID: targetTimelineID)
+            } else {
+                closeTranscriptPanel()
+            }
+            return .success([
+                "visible": isTranscriptPanelVisible,
+                "timeline_id": targetTimelineID?.uuidString ?? NSNull(),
+            ])
 
         default:
             return .failure(.init(message: "Unknown tool: \(name)"))
@@ -2312,6 +2381,16 @@ extension CanvasView {
                 dict["layer"] = inferLayer(of: item, on: block)
                 dict["timeline_start_seconds"] = Double((item.frame.minX - block.frame.maxX) / Timeline.secondWidth)
             }
+            if let note = item.note, !note.isEmpty {
+                dict["note"] = note
+            }
+            let activeMarkers = item.markers
+                .filter { $0.time >= item.sourceStart - 0.005 && $0.time <= item.sourceStart + item.duration + 0.005 }
+                .sorted { $0.time < $1.time }
+            if !activeMarkers.isEmpty {
+                dict["markers"] = activeMarkers.map { mcpMarker($0, on: item) }
+                dict["marker_count"] = activeMarkers.count
+            }
         } else {
             let x0 = item.frame.maxX
             let attached = attachedClips(to: item).filter { $0.frame.maxX > x0 + 0.01 }
@@ -2340,14 +2419,7 @@ extension CanvasView {
                 "offset_y": Double(offset.y),
             ],
             "items": items.map { mcpItem($0) },
-            "groups": groups.map {
-                [
-                    "id": $0.id.uuidString,
-                    "name": $0.name,
-                    "color_index": $0.colorIndex,
-                    "members": $0.members.map(\.uuidString).sorted(),
-                ]
-            },
+            "groups": groups.map { mcpGroup($0) },
             "selection": selection.map(\.uuidString).sorted(),
             "can_undo": window?.undoManager?.canUndo ?? false,
             "can_redo": window?.undoManager?.canRedo ?? false,
@@ -2356,6 +2428,654 @@ extension CanvasView {
             dict["playhead"] = ["item_id": ph.itemID.uuidString, "time_seconds": ph.time]
         }
         return dict
+    }
+
+    // MARK: - Markers, Notes, Groups, Camera Focus & Selection Context (MCP)
+
+    private func mcpGroup(_ g: CanvasGroup) -> [String: Any] {
+        let colorName = Self.groupPalette[min(max(0, g.colorIndex), Self.groupPalette.count - 1)].name.lowercased()
+        var dict: [String: Any] = [
+            "id": g.id.uuidString,
+            "name": g.name,
+            "color": colorName,
+            "color_index": g.colorIndex,
+            "members": g.members.map(\.uuidString).sorted(),
+        ]
+        if let note = g.note, !note.isEmpty {
+            dict["note"] = note
+        }
+        return dict
+    }
+
+    private func mcpMarker(_ m: ClipMarker, on clip: CanvasItem) -> [String: Any] {
+        let clipTime = m.time - clip.sourceStart
+        var dict: [String: Any] = [
+            "id": m.id.uuidString,
+            "time": round3(m.time),
+            "clip_time": round3(clipTime),
+            "label": m.label,
+            "color": m.color,
+        ]
+        if let note = m.note, !note.isEmpty {
+            dict["note"] = note
+        }
+        if let block = ownerTimeline(of: clip) {
+            let tlStart = Double((clip.frame.minX - block.frame.maxX) / Timeline.secondWidth)
+            dict["timeline_time"] = round3(tlStart + clipTime)
+        }
+        return dict
+    }
+
+    private func mcpAddMarker(_ args: [String: Any]) -> Result<[String: Any], MCPError> {
+        guard let idStr = args["id"] as? String,
+              let uuid = UUID(uuidString: idStr),
+              let clip = item(with: uuid), !clip.isTimeline else {
+            return .failure(.init(message: "Clip not found: \(args["id"] ?? "nil")"))
+        }
+        guard clip.state == .ready else {
+            return .failure(.init(message: "Clip is not ready yet: \(clip.name)"))
+        }
+        guard let rawTime = doubleArg(args, "time") else {
+            return .failure(.init(message: "Parameter 'time' must be a finite number."))
+        }
+        let timeSpace = (args["time_space"] as? String)?.lowercased() ?? "source"
+        guard timeSpace == "source" || timeSpace == "clip" else {
+            return .failure(.init(message: "Invalid 'time_space': \(timeSpace). Use 'source' or 'clip'."))
+        }
+        guard let rawLabel = args["label"] as? String else {
+            return .failure(.init(message: "Parameter 'label' must be a non-empty string."))
+        }
+        let label = rawLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !label.isEmpty else {
+            return .failure(.init(message: "Parameter 'label' must be a non-empty string."))
+        }
+
+        let sourceTime = timeSpace == "clip" ? clip.sourceStart + rawTime : rawTime
+        guard sourceTime >= 0 && sourceTime <= clip.fileDuration + 0.05 else {
+            return .failure(.init(message: "Marker time \(round3(sourceTime))s is outside the clip's source file duration [0, \(round3(clip.fileDuration))s]."))
+        }
+        let clampedSourceTime = min(max(0, sourceTime), clip.fileDuration)
+
+        let validColors = Self.groupPalette.map { $0.name.lowercased() }.joined(separator: ", ")
+        let colorName: String
+        if let rawColor = args["color"] as? String {
+            guard let idx = Self.groupColorIndex(for: rawColor) else {
+                return .failure(.init(message: "Unknown marker color '\(rawColor)'. Valid colors: \(validColors)."))
+            }
+            colorName = Self.groupPalette[idx].name.lowercased()
+        } else if args["color"] != nil && !(args["color"] is NSNull) {
+            return .failure(.init(message: "Parameter 'color' must be a color name string. Valid colors: \(validColors)."))
+        } else {
+            colorName = "yellow"
+        }
+
+        let cleanNote: String? = (args["note"] as? String)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .flatMap { $0.isEmpty ? nil : $0 }
+
+        let before = snapshot()
+        let marker = ClipMarker(time: clampedSourceTime, label: label, note: cleanNote, color: colorName)
+        clip.markers.append(marker)
+        clip.markers.sort { $0.time < $1.time }
+        recordUndo(before, name: "Add Marker")
+        noAnimation { updateOverlay() }
+
+        return .success([
+            "clip_id": clip.id.uuidString,
+            "marker": mcpMarker(marker, on: clip),
+            "marker_count": clip.markers.count,
+        ])
+    }
+
+    private func mcpRemoveMarker(_ args: [String: Any]) -> Result<[String: Any], MCPError> {
+        let markerIDStr = (args["marker_id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let clipIDStr = (args["id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let clearAll = boolArg(args, "clear_all") ?? false
+
+        if let markerIDStr {
+            guard let markerUUID = UUID(uuidString: markerIDStr) else {
+                return .failure(.init(message: "Invalid 'marker_id': \(markerIDStr)"))
+            }
+            let candidates: [CanvasItem]
+            if let clipIDStr {
+                guard let clipUUID = UUID(uuidString: clipIDStr),
+                      let clip = item(with: clipUUID), !clip.isTimeline else {
+                    return .failure(.init(message: "Clip not found: \(clipIDStr)"))
+                }
+                candidates = [clip]
+            } else {
+                candidates = items.filter { !$0.isTimeline }
+            }
+
+            guard let targetClip = candidates.first(where: { c in c.markers.contains { $0.id == markerUUID } }) else {
+                return .failure(.init(message: "Marker not found: \(markerIDStr)"))
+            }
+            let before = snapshot()
+            let prevCount = targetClip.markers.count
+            targetClip.markers.removeAll { $0.id == markerUUID }
+            let removed = prevCount - targetClip.markers.count
+            if removed > 0 {
+                recordUndo(before, name: "Remove Marker")
+                noAnimation { updateOverlay() }
+            }
+            return .success([
+                "removed_count": removed,
+                "clip_id": targetClip.id.uuidString,
+            ])
+        }
+
+        if clearAll {
+            guard let clipIDStr,
+                  let clipUUID = UUID(uuidString: clipIDStr),
+                  let clip = item(with: clipUUID), !clip.isTimeline else {
+                return .failure(.init(message: "Parameter 'id' (clip UUID) is required when 'clear_all' is true."))
+            }
+            let removed = clip.markers.count
+            if removed > 0 {
+                let before = snapshot()
+                clip.markers.removeAll()
+                recordUndo(before, name: "Remove Marker")
+                noAnimation { updateOverlay() }
+            }
+            return .success([
+                "removed_count": removed,
+                "clip_id": clip.id.uuidString,
+            ])
+        }
+
+        return .failure(.init(message: "Provide 'marker_id', or 'id' with 'clear_all: true'."))
+    }
+
+    private func mcpListMarkers(_ args: [String: Any]) -> Result<[String: Any], MCPError> {
+        let clipIDStr = (args["id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let timelineIDStr = (args["timeline_id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        if clipIDStr != nil && timelineIDStr != nil {
+            return .failure(.init(message: "Provide either 'id' or 'timeline_id', not both."))
+        }
+
+        var filterColor: String? = nil
+        if let rawColor = args["color"] as? String, !rawColor.isEmpty {
+            guard let idx = Self.groupColorIndex(for: rawColor) else {
+                let validColors = Self.groupPalette.map { $0.name.lowercased() }.joined(separator: ", ")
+                return .failure(.init(message: "Unknown color filter '\(rawColor)'. Valid colors: \(validColors)."))
+            }
+            filterColor = Self.groupPalette[idx].name.lowercased()
+        }
+        let includeTrimmed = boolArg(args, "include_trimmed") ?? false
+
+        let candidates: [CanvasItem]
+        if let clipIDStr {
+            guard let uuid = UUID(uuidString: clipIDStr),
+                  let clip = item(with: uuid), !clip.isTimeline else {
+                return .failure(.init(message: "Clip not found: \(clipIDStr)"))
+            }
+            candidates = [clip]
+        } else if let timelineIDStr {
+            guard let uuid = UUID(uuidString: timelineIDStr),
+                  let block = item(with: uuid), block.isTimeline else {
+                return .failure(.init(message: "Timeline not found: \(timelineIDStr)"))
+            }
+            candidates = attachedClips(to: block)
+        } else {
+            candidates = items.filter { !$0.isTimeline }
+        }
+
+        struct MarkerEntry {
+            let onTimeline: Bool
+            let timelineTime: Double
+            let clipName: String
+            let sourceTime: Double
+            let payload: [String: Any]
+        }
+
+        var collected: [MarkerEntry] = []
+        for clip in candidates {
+            let owner = ownerTimeline(of: clip)
+            let layer = owner.map { inferLayer(of: clip, on: $0) }
+            let tlStart = owner.map { Double((clip.frame.minX - $0.frame.maxX) / Timeline.secondWidth) }
+
+            for m in clip.markers {
+                let inActive = m.time >= clip.sourceStart - 0.005 && m.time <= clip.sourceStart + clip.duration + 0.005
+                if !includeTrimmed && !inActive { continue }
+                if let fc = filterColor, m.color.lowercased() != fc { continue }
+
+                let clipTime = m.time - clip.sourceStart
+                var entry: [String: Any] = [
+                    "marker_id": m.id.uuidString,
+                    "clip_id": clip.id.uuidString,
+                    "clip_name": clip.name,
+                    "time": round3(m.time),
+                    "clip_time": round3(clipTime),
+                    "label": m.label,
+                    "color": m.color,
+                    "in_active_range": inActive,
+                ]
+                if let note = m.note, !note.isEmpty {
+                    entry["note"] = note
+                }
+                var sortTlTime = 0.0
+                if let block = owner, let ts = tlStart, let l = layer {
+                    sortTlTime = ts + clipTime
+                    entry["timeline_id"] = block.id.uuidString
+                    entry["layer"] = l
+                    entry["timeline_time"] = round3(sortTlTime)
+                }
+                collected.append(MarkerEntry(
+                    onTimeline: owner != nil,
+                    timelineTime: sortTlTime,
+                    clipName: clip.name,
+                    sourceTime: m.time,
+                    payload: entry
+                ))
+            }
+        }
+
+        collected.sort { a, b in
+            if a.onTimeline != b.onTimeline { return a.onTimeline }
+            if a.onTimeline {
+                if a.timelineTime != b.timelineTime { return a.timelineTime < b.timelineTime }
+                return a.clipName < b.clipName
+            }
+            if a.clipName != b.clipName { return a.clipName < b.clipName }
+            return a.sourceTime < b.sourceTime
+        }
+
+        return .success([
+            "count": collected.count,
+            "markers": collected.map(\.payload),
+        ])
+    }
+
+    private func mcpSetClipNote(_ args: [String: Any]) -> Result<[String: Any], MCPError> {
+        guard let idStr = args["id"] as? String,
+              let uuid = UUID(uuidString: idStr),
+              let clip = item(with: uuid), !clip.isTimeline else {
+            return .failure(.init(message: "Clip not found: \(args["id"] ?? "nil")"))
+        }
+        let cleanNote: String?
+        if let raw = args["note"] as? String {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            cleanNote = trimmed.isEmpty ? nil : trimmed
+        } else {
+            cleanNote = nil
+        }
+
+        let before = snapshot()
+        clip.note = cleanNote
+        recordUndo(before, name: "Set Clip Note")
+        noAnimation { updateOverlay() }
+
+        return .success([
+            "clip_id": clip.id.uuidString,
+            "note": clip.note ?? NSNull(),
+        ])
+    }
+
+    private func mcpSetGroupColor(_ args: [String: Any]) -> Result<[String: Any], MCPError> {
+        guard let idStr = args["id"] as? String,
+              let uuid = UUID(uuidString: idStr),
+              let idx = groups.firstIndex(where: { $0.id == uuid }) else {
+            return .failure(.init(message: "Group not found: \(args["id"] ?? "nil")"))
+        }
+
+        let hasColor = args["color"] != nil && !(args["color"] is NSNull)
+        let hasColorIndex = args["color_index"] != nil && !(args["color_index"] is NSNull)
+        let hasName = args["name"] != nil && !(args["name"] is NSNull)
+        let hasNote = args.keys.contains("note")
+
+        guard hasColor || hasColorIndex || hasName || hasNote else {
+            return .failure(.init(message: "Provide at least one of 'color', 'color_index', 'name', or 'note'."))
+        }
+
+        var resolvedColorIndex: Int? = nil
+        let validColors = Self.groupPalette.map { $0.name.lowercased() }.joined(separator: ", ")
+        if hasColor {
+            guard let colorStr = args["color"] as? String,
+                  let ci = Self.groupColorIndex(for: colorStr) else {
+                return .failure(.init(message: "Unknown group color '\(args["color"] ?? "nil")'. Valid colors: \(validColors)."))
+            }
+            resolvedColorIndex = ci
+        } else if hasColorIndex {
+            guard let ci = intArg(args, "color_index"), ci >= 0 && ci < Self.groupPalette.count else {
+                return .failure(.init(message: "Parameter 'color_index' must be an integer in 0..<\(Self.groupPalette.count)."))
+            }
+            resolvedColorIndex = ci
+        }
+
+        var resolvedName: String? = nil
+        if hasName {
+            guard let rawName = args["name"] as? String else {
+                return .failure(.init(message: "Parameter 'name' must be a non-empty string."))
+            }
+            let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else {
+                return .failure(.init(message: "Parameter 'name' must be a non-empty string."))
+            }
+            resolvedName = trimmed
+        }
+
+        let before = snapshot()
+        if let ci = resolvedColorIndex {
+            groups[idx].colorIndex = ci
+        }
+        if let newName = resolvedName {
+            groups[idx].name = newName
+        }
+        if hasNote {
+            if let rawNote = args["note"] as? String {
+                let trimmed = rawNote.trimmingCharacters(in: .whitespacesAndNewlines)
+                groups[idx].note = trimmed.isEmpty ? nil : trimmed
+            } else {
+                groups[idx].note = nil
+            }
+        }
+        recordUndo(before, name: "Update Group")
+        noAnimation { updateOverlay() }
+
+        return .success(["group": mcpGroup(groups[idx])])
+    }
+
+    private func mcpFocusItems(_ args: [String: Any]) -> Result<[String: Any], MCPError> {
+        let rawIDs = args["ids"] as? [String]
+        let groupIDStr = (args["group_id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let includeAttached = boolArg(args, "include_attached") ?? true
+        let padding = min(max(doubleArg(args, "padding") ?? 100, 20), 400)
+        let maxScaleArg = min(max(doubleArg(args, "max_scale") ?? 2.0, 0.1), 8.0)
+        let animate = boolArg(args, "animate") ?? true
+
+        var targetIDs: Set<UUID> = []
+
+        if let rawIDs {
+            for idStr in rawIDs {
+                guard let uuid = UUID(uuidString: idStr), let found = item(with: uuid) else {
+                    return .failure(.init(message: "Item not found: \(idStr)"))
+                }
+                targetIDs.insert(found.id)
+                if found.isTimeline && includeAttached {
+                    for attached in attachedClips(to: found) {
+                        targetIDs.insert(attached.id)
+                    }
+                }
+            }
+        }
+
+        if let groupIDStr {
+            guard let gUUID = UUID(uuidString: groupIDStr),
+                  let group = groups.first(where: { $0.id == gUUID }) else {
+                return .failure(.init(message: "Group not found: \(groupIDStr)"))
+            }
+            for memberID in group.members where item(with: memberID) != nil {
+                targetIDs.insert(memberID)
+            }
+        }
+
+        if rawIDs == nil && groupIDStr == nil {
+            guard !selection.isEmpty else {
+                return .failure(.init(message: "Provide 'ids', 'group_id', or select at least one item on the canvas."))
+            }
+            targetIDs = selection
+        }
+
+        let targetItems = items.filter { targetIDs.contains($0.id) }
+        guard let first = targetItems.first else {
+            return .failure(.init(message: "No matching items to focus."))
+        }
+
+        let union = targetItems.dropFirst().reduce(first.frame) { $0.union($1.frame) }
+        let pad = CGFloat(padding)
+        let avail = CGSize(width: max(bounds.width - pad * 2, 50), height: max(bounds.height - pad * 2, 50))
+        let s = min(max(min(avail.width / max(union.width, 1), avail.height / max(union.height, 1)), minScale), CGFloat(maxScaleArg))
+        let center = CGPoint(x: union.midX, y: union.midY)
+
+        if animate {
+            animateCamera(toScale: s, center: center, duration: 0.35)
+        } else {
+            scale = s
+            offset = CGPoint(x: bounds.midX - center.x * s, y: bounds.midY - center.y * s)
+            applyCamera()
+        }
+
+        return .success([
+            "focused_count": targetItems.count,
+            "target_scale": round3(Double(s)),
+            "center": ["x": round3(Double(center.x)), "y": round3(Double(center.y))],
+            "animated": animate,
+        ])
+    }
+
+    private func mcpGetSelectionContext(_ args: [String: Any]) -> Result<[String: Any], MCPError> {
+        let neighborCount = max(0, min(intArg(args, "neighbor_count") ?? 1, 5))
+        let includeWords = boolArg(args, "include_words") ?? true
+
+        let selectedItemsList = items.filter { selection.contains($0.id) }
+        let selectedItemsPayload: [[String: Any]] = selectedItemsList.map { item in
+            var dict = mcpItem(item)
+            if !item.isTimeline {
+                let activeStart = item.sourceStart
+                let activeEnd = item.sourceStart + item.duration
+                let activeSegs = item.subtitles.filter { $0.end > activeStart && $0.start < activeEnd }
+                let owner = ownerTimeline(of: item)
+                let tlOffset: Double? = owner.map { block in
+                    let tlStart = Double((item.frame.minX - block.frame.maxX) / Timeline.secondWidth)
+                    return tlStart - item.sourceStart
+                }
+                dict["transcript_text"] = activeSegs.map(\.text).joined(separator: " ")
+                dict["transcript_segments"] = activeSegs.map {
+                    mcpTranscriptSegment($0, includeWords: includeWords, timelineOffset: tlOffset, activeWindow: (activeStart, activeEnd))
+                }
+            }
+            return dict
+        }
+
+        let selectedGroupsPayload = groups
+            .filter { !$0.members.isDisjoint(with: selection) }
+            .map { mcpGroup($0) }
+
+        let playheadItem: CanvasItem? = playhead.flatMap { item(with: $0.itemID) }
+        let playheadPayload: Any
+        if let ph = playhead, let pItem = playheadItem {
+            let sourceTime = pItem.sourceStart + ph.time
+            var phDict: [String: Any] = [
+                "item_id": pItem.id.uuidString,
+                "item_name": pItem.name,
+                "clip_time": round3(ph.time),
+                "source_time": round3(sourceTime),
+            ]
+            if let activeSub = pItem.subtitleText(atClipTime: ph.time) {
+                phDict["active_subtitle"] = activeSub
+            }
+            if let block = ownerTimeline(of: pItem) {
+                let tlStart = Double((pItem.frame.minX - block.frame.maxX) / Timeline.secondWidth)
+                phDict["timeline_id"] = block.id.uuidString
+                phDict["layer"] = inferLayer(of: pItem, on: block)
+                phDict["timeline_time"] = round3(tlStart + ph.time)
+            }
+            let nearby = pItem.markers
+                .filter { abs($0.time - sourceTime) <= 2.0 }
+                .sorted { $0.time < $1.time }
+                .map { mcpMarker($0, on: pItem) }
+            phDict["nearby_markers"] = nearby
+            playheadPayload = phDict
+        } else {
+            playheadPayload = NSNull()
+        }
+
+        // Infer active timeline
+        let inferredTimeline: CanvasItem? = {
+            if let selTl = selectedItemsList.first(where: \.isTimeline) { return selTl }
+            if let selClip = selectedItemsList.first(where: { !$0.isTimeline }),
+               let owner = ownerTimeline(of: selClip) {
+                return owner
+            }
+            if let pItem = playheadItem, !pItem.isTimeline, let owner = ownerTimeline(of: pItem) {
+                return owner
+            }
+            let allTimelines = items.filter(\.isTimeline)
+            return allTimelines.count == 1 ? allTimelines[0] : nil
+        }()
+
+        let activeTimelinePayload: Any
+        if let tl = inferredTimeline {
+            let x0 = tl.frame.maxX
+            let attached = attachedClips(to: tl).filter { $0.frame.maxX > x0 + 0.01 }
+            let total = attached.map { Double(($0.frame.maxX - x0) / Timeline.secondWidth) }.max() ?? 0
+            activeTimelinePayload = [
+                "timeline_id": tl.id.uuidString,
+                "timeline_name": tl.name,
+                "clip_count": attached.count,
+                "total_duration_seconds": round3(total),
+            ]
+        } else {
+            activeTimelinePayload = NSNull()
+        }
+
+        // Anchor clips for neighbors and surrounding transcript
+        var anchorClips = selectedItemsList.filter { !$0.isTimeline }
+        if anchorClips.isEmpty, let pItem = playheadItem, !pItem.isTimeline {
+            anchorClips = [pItem]
+        }
+
+        func neighborClipSummary(_ clip: CanvasItem, on block: CanvasItem) -> [String: Any] {
+            let tlStart = Double((clip.frame.minX - block.frame.maxX) / Timeline.secondWidth)
+            return [
+                "id": clip.id.uuidString,
+                "name": clip.name,
+                "layer": inferLayer(of: clip, on: block),
+                "timeline_start_seconds": round3(tlStart),
+                "duration_seconds": round3(clip.duration),
+            ]
+        }
+
+        var contextClipIDs: Set<UUID> = Set(anchorClips.map(\.id))
+        var neighborsPayload: [[String: Any]] = []
+
+        for anchor in anchorClips {
+            guard let block = ownerTimeline(of: anchor) else { continue }
+            let anchorLayer = inferLayer(of: anchor, on: block)
+            let x0 = block.frame.maxX
+            let aStart = Double((anchor.frame.minX - x0) / Timeline.secondWidth)
+            let aEnd = aStart + anchor.duration
+            let attached = attachedClips(to: block)
+
+            let sameLayer = attached.filter { $0.id != anchor.id && inferLayer(of: $0, on: block) == anchorLayer }
+            let prevClips = Array(
+                sameLayer
+                    .filter { $0.frame.minX < anchor.frame.minX }
+                    .sorted { $0.frame.maxX > $1.frame.maxX }
+                    .prefix(neighborCount)
+                    .reversed()
+            )
+            let nextClips = Array(
+                sameLayer
+                    .filter { $0.frame.minX > anchor.frame.minX }
+                    .sorted { $0.frame.minX < $1.frame.minX }
+                    .prefix(neighborCount)
+            )
+            let overlappingOther = attached
+                .filter { clip in
+                    guard clip.id != anchor.id else { return false }
+                    let l = inferLayer(of: clip, on: block)
+                    guard l != anchorLayer else { return false }
+                    let cStart = Double((clip.frame.minX - x0) / Timeline.secondWidth)
+                    let cEnd = cStart + clip.duration
+                    return cStart < aEnd - 0.001 && cEnd > aStart + 0.001
+                }
+                .sorted { a, b in
+                    let la = inferLayer(of: a, on: block), lb = inferLayer(of: b, on: block)
+                    if la != lb { return la < lb }
+                    return a.frame.minX < b.frame.minX
+                }
+
+            for c in prevClips { contextClipIDs.insert(c.id) }
+            for c in nextClips { contextClipIDs.insert(c.id) }
+
+            neighborsPayload.append([
+                "clip_id": anchor.id.uuidString,
+                "clip_name": anchor.name,
+                "timeline_id": block.id.uuidString,
+                "layer": anchorLayer,
+                "previous_on_layer": prevClips.map { neighborClipSummary($0, on: block) },
+                "next_on_layer": nextClips.map { neighborClipSummary($0, on: block) },
+                "overlapping_other_layers": overlappingOther.map { neighborClipSummary($0, on: block) },
+            ])
+        }
+
+        // Surrounding transcript across anchor clips + their previous/next same-layer neighbors
+        let contextClips = items
+            .filter { contextClipIDs.contains($0.id) && !$0.subtitles.isEmpty }
+            .sorted { a, b in
+                if a.frame.minX != b.frame.minX { return a.frame.minX < b.frame.minX }
+                return a.frame.minY < b.frame.minY
+            }
+
+        var seenSegKeys: Set<String> = []
+        var surroundingTranscript: [[String: Any]] = []
+
+        for clip in contextClips {
+            let activeStart = clip.sourceStart
+            let activeEnd = clip.sourceStart + clip.duration
+            let owner = ownerTimeline(of: clip)
+            let layer = owner.map { inferLayer(of: clip, on: $0) }
+            let clipTlStart = owner.map { Double((clip.frame.minX - $0.frame.maxX) / Timeline.secondWidth) }
+            let clipTlEnd = clipTlStart.map { $0 + clip.duration }
+            let isSelected = selection.contains(clip.id)
+
+            for seg in clip.subtitles where seg.end > activeStart && seg.start < activeEnd {
+                let dedupKey = "\(clip.id.uuidString)|\(round3(seg.start))|\(round3(seg.end))|\(seg.text)"
+                guard seenSegKeys.insert(dedupKey).inserted else { continue }
+
+                var entry: [String: Any] = [
+                    "clip_id": clip.id.uuidString,
+                    "clip_name": clip.name,
+                    "is_selected": isSelected,
+                    "source_start": round3(seg.start),
+                    "source_end": round3(seg.end),
+                    "text": seg.text,
+                ]
+                if let l = layer {
+                    entry["layer"] = l
+                }
+                if let ts = clipTlStart, let te = clipTlEnd {
+                    let segTlStart = max(ts, min(te, ts + (seg.start - activeStart)))
+                    let segTlEnd = max(segTlStart, min(te, ts + (seg.end - activeStart)))
+                    entry["timeline_start"] = round3(segTlStart)
+                    entry["timeline_end"] = round3(segTlEnd)
+                }
+                if includeWords, let rawWords = seg.words {
+                    let activeWords = rawWords.filter { $0.end > activeStart && $0.start < activeEnd }
+                    if !activeWords.isEmpty {
+                        entry["words"] = activeWords.map { w -> [String: Any] in
+                            var wd: [String: Any] = [
+                                "word": w.word,
+                                "source_start": round3(w.start),
+                                "source_end": round3(w.end),
+                            ]
+                            if let ts = clipTlStart, let te = clipTlEnd {
+                                let wTlStart = max(ts, min(te, ts + (w.start - activeStart)))
+                                let wTlEnd = max(wTlStart, min(te, ts + (w.end - activeStart)))
+                                wd["timeline_start"] = round3(wTlStart)
+                                wd["timeline_end"] = round3(wTlEnd)
+                            }
+                            if let prob = w.probability {
+                                wd["probability"] = round3(prob)
+                            }
+                            return wd
+                        }
+                    }
+                }
+                surroundingTranscript.append(entry)
+            }
+        }
+
+        return .success([
+            "selection_count": selection.count,
+            "selected_items": selectedItemsPayload,
+            "selected_groups": selectedGroupsPayload,
+            "playhead": playheadPayload,
+            "active_timeline": activeTimelinePayload,
+            "neighbors": neighborsPayload,
+            "surrounding_transcript": surroundingTranscript,
+        ])
     }
 
     // MARK: - FCPXML Import (DaVinci Resolve / Final Cut Pro)

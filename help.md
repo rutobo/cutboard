@@ -90,12 +90,15 @@ Drag the top or bottom edge (`↕` cursor) to resize clip height. Snaps to the d
 - Clicking empty canvas removes the playhead.
 - Holding Space and dragging pans the canvas without triggering playback.
 
-### Floating Preview Window
+### Floating Preview & Timeline Transcript Panels
 
-- Toggle open/close: **`P`**, the Picture-in-Picture button in the title bar, `⇧⌘P`, or **View → Floating Preview**. Closed by default and never opens automatically.
-- Drag from anywhere to move, resize freely — aspect ratio always matches the active clip.
-- While open, the hover mini-player is hidden.
-- Window position and size are remembered.
+- **Floating Preview:** toggle with **`P`**, the Picture-in-Picture button in the title bar, `⇧⌘P`, or **View → Floating Preview**. Closed by default and never opens automatically.
+  - Drag from anywhere to move, resize freely — aspect ratio always matches the active clip.
+  - While open, the hover mini-player is hidden.
+  - Window position and size are remembered.
+- **Timeline Transcript Panel:** toggle with the quote button in the title bar, `⇧⌘T`, **View → Timeline Transcript**, or MCP `toggle_transcript_panel`.
+  - Displays the assembled timeline's spoken transcript in chronological order with timeline timecodes, layer tags, clip names, and marker flags.
+  - Includes a timeline switcher, live search filter, and **Copy** button; click any line to jump the playhead and camera directly to that moment on the canvas.
 
 ## Clip Chains
 
@@ -166,7 +169,7 @@ Exit group editing with `Esc` or by clicking outside the group.
 
 ## Projects (`.cutboard`)
 
-- Projects are saved as JSON `.cutboard` files preserving exact item UUIDs, trims, custom heights, linked/detached audio, groups, subtitles (including word-level timestamps), timeline baselines, settings, and camera position.
+- Projects are saved as JSON `.cutboard` files preserving exact item UUIDs, trims, custom heights, linked/detached audio, groups (with colors and notes), clip markers and notes, subtitles (including word-level timestamps), timeline baselines, settings, and camera position.
 - Open a `.cutboard` file from Finder, CLI (`open -a build/Cutboard.app /path/to/project.cutboard`), or headlessly via MCP (`save_project`, `open_project`).
 
 ## MCP Server & AI Editing
@@ -179,17 +182,21 @@ AI agents do not need to compute pixel coordinates (`1 second = 16 world units`)
 - **Layers `+1`, `+2`, …:** stacked flush above Layer `0` (higher layers visually override lower layers in preview and export — ideal for B-roll and overlays).
 - **Layers `-1`, `-2`, …:** stacked flush below Layer `0` (ideal for music beds, SFX, and detached dialogue; all attached audio mixes together).
 
-### Available MCP Tools (41)
+### Live AI Activity Visibility
+- While an external MCP client is running a tool or holds an open transaction, a subtle **AI activity HUD pill** appears at the top of the canvas.
+- Clips and timelines created or modified in the latest AI pass receive a temporary **teal highlight outline** (auto-fades after a few seconds or clears immediately when you click the canvas).
+
+### Available MCP Tools (49)
 
 | Category | Tools |
 |---|---|
-| **Inspection & Camera** | `get_state` (includes `project_path`, `is_document_edited`, and per-clip `timeline_id` / `layer` / `timeline_start_seconds`), `select_items`, `zoom_to_fit` |
+| **Inspection, Selection & Camera** | `get_state` (includes `project_path`, `is_document_edited`, per-clip `timeline_id` / `layer` / `timeline_start_seconds`, notes & markers), `get_selection_context` (selected clips/groups, playhead, same-layer neighbors, overlapping layers, surrounding transcript), `select_items`, `focus_items` (smooth camera fly-to for clips, groups, or timelines), `zoom_to_fit` |
 | **Media & Non-Destructive Subclips** | `import_media`, `import_fcpxml`, `create_subclip` (extract `[start, end]` or clone from `source_id`/`path` without modifying the source; supports `mute_audio`, `audio_only`, and semantic placement) |
 | **Declarative Assembly & Placement** | `add_timeline`, `rename_timeline`, `assemble_timeline` (`create` / `replace` / `append` multi-layer sequences in one Undo step with frame quantization), `place_clip` (`timeline_id` + `layer` + `at_seconds`, `after_item_id`, `before_item_id`, `above_item_id`, `below_item_id`), `move_items` |
 | **Clip & Ripple Editing** | `split_clip`, `trim_clip`, `delete_items`, `ripple_delete` (by clip IDs or `[start_seconds, end_seconds]` range with auto-split on straddling clips), `close_gaps` (per-layer or whole-timeline while preserving B-roll sync) |
-| **Audio & Groups** | `detach_audio`, `merge_audio`, `group_items`, `ungroup_items` |
+| **Audio, Groups, Markers & Notes** | `detach_audio`, `merge_audio`, `group_items`, `ungroup_items`, `set_group_color` (color, name, and zone note), `add_marker`, `remove_marker`, `list_markers`, `set_clip_note` |
 | **Transactional Undo** | `begin_transaction`, `commit_transaction`, `rollback_transaction`, `batch` (atomic rollback on error by default), `undo`, `redo` |
-| **Project Checkpoints** | `save_project`, `open_project` |
+| **Project Checkpoints & UI Panels** | `save_project`, `open_project`, `toggle_transcript_panel` |
 | **Vision, Speech & Media Analysis** | `render_contact_sheet` (full overview, zoomed `start`/`duration` window, or frame-exact `timestamps` in `source`/`clip` space), `transcribe_clip` (with `word_timestamps` saved in project), `get_transcript` (read cached per-clip, per-timeline, or canvas-wide transcript index), `search_transcript` (text/regex search returning word-level & timeline timestamps), `analyze_audio` (native speech/silence intervals, dBFS stats, envelope, beats/BPM), `detect_scenes` (native shot boundaries + black/blur/shake defect detection), `list_whisper_models`, `download_whisper_model` |
 | **Pre-Handoff QA & Timeline Vision** | `validate_timeline` (automated checks for flash gaps, black gaps, sliver clips, same-layer overlaps, pre-origin clips, and mid-word speech cuts), `render_timeline_sheet` (composed multi-layer timeline contact sheet with layer/gap badges), `inspect_cuts` (side-by-side `OUT \| IN` frame-pair contact sheet for every visible cut with pagination) |
 | **Settings & Export** | `set_project_settings`, `export_timeline` |
@@ -222,6 +229,7 @@ AI agents do not need to compute pixel coordinates (`1 second = 16 world units`)
 | `⌘⌥I` | Clip info |
 | `Space` | Play / Stop (tap); Pan canvas (hold + drag) |
 | `P` / `⇧⌘P` | Toggle floating preview |
+| `⇧⌘T` | Toggle Timeline Transcript panel |
 | `⌘=` / `⌘−` / `+` / `−` | Zoom in / out |
 | `⌘0`, `Shift+0` | Zoom to 100% |
 | `⌘1`, `Shift+1` | Zoom to fit all |

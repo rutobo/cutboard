@@ -767,6 +767,115 @@ enum MCPTools {
                 ],
             ],
         ],
+        [
+            "name": "add_marker",
+            "description": "Attach a named, color-coded marker to a clip (anchored in source-file seconds so it stays synced across splits and trims) and display it visually on the canvas.",
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "id": ["type": "string", "description": "Clip UUID."],
+                    "time": ["type": "number", "description": "Timestamp in seconds (interpreted according to 'time_space')."],
+                    "time_space": ["type": "string", "enum": ["source", "clip"], "description": "Time coordinate space: 'source' (default, seconds from source file start) or 'clip' (seconds from clip's trimmed start)."],
+                    "label": ["type": "string", "description": "Short marker label shown on the canvas pill."],
+                    "note": ["type": "string", "description": "Optional longer note for the marker."],
+                    "color": ["type": "string", "enum": ["gray", "red", "orange", "yellow", "green", "teal", "blue", "purple", "pink"], "description": "Marker palette color (default: 'yellow')."],
+                ],
+                "required": ["id", "time", "label"],
+            ],
+        ],
+        [
+            "name": "remove_marker",
+            "description": "Remove a specific marker by 'marker_id', or clear all markers on a clip with 'id' + 'clear_all: true'.",
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "marker_id": ["type": "string", "description": "UUID of the marker to remove."],
+                    "id": ["type": "string", "description": "Optional clip UUID to scope removal (required when 'clear_all' is true)."],
+                    "clear_all": ["type": "boolean", "description": "If true, remove all markers from clip 'id' (default: false)."],
+                ],
+            ],
+        ],
+        [
+            "name": "list_markers",
+            "description": "List markers across a specific clip, a timeline, or the entire canvas, ordered chronologically.",
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "id": ["type": "string", "description": "Optional clip UUID (mutually exclusive with 'timeline_id')."],
+                    "timeline_id": ["type": "string", "description": "Optional Timeline block UUID (mutually exclusive with 'id')."],
+                    "color": ["type": "string", "enum": ["gray", "red", "orange", "yellow", "green", "teal", "blue", "purple", "pink"], "description": "Optional palette color filter."],
+                    "include_trimmed": ["type": "boolean", "description": "Include markers outside the clip's active trimmed range (default: false)."],
+                ],
+            ],
+        ],
+        [
+            "name": "set_clip_note",
+            "description": "Set or clear a free-form editorial note on a clip (rendered as a compact badge on the canvas).",
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "id": ["type": "string", "description": "Clip UUID."],
+                    "note": ["type": "string", "description": "Note text. Pass an empty string or omit/null to clear the note."],
+                ],
+                "required": ["id"],
+            ],
+        ],
+        [
+            "name": "set_group_color",
+            "description": "Update a group's color, name, and/or editorial note on the canvas.",
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "id": ["type": "string", "description": "Group UUID."],
+                    "color": ["type": "string", "enum": ["gray", "red", "orange", "yellow", "green", "teal", "blue", "purple", "pink"], "description": "Optional palette color name."],
+                    "color_index": ["type": "integer", "description": "Optional palette index (0..8)."],
+                    "name": ["type": "string", "description": "Optional new group name."],
+                    "note": ["type": "string", "description": "Optional group note shown in the group header (empty string clears the note; omit to leave unchanged)."],
+                ],
+                "required": ["id"],
+            ],
+        ],
+        [
+            "name": "focus_items",
+            "description": "Smoothly pan and zoom the canvas camera to frame specific items, a timeline (with its attached clips), a group, or the current selection.",
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "ids": [
+                        "type": "array",
+                        "items": ["type": "string"],
+                        "description": "Optional array of clip or Timeline UUIDs to frame.",
+                    ],
+                    "group_id": ["type": "string", "description": "Optional group UUID whose members should be framed."],
+                    "include_attached": ["type": "boolean", "description": "When a Timeline UUID is in 'ids', also include its attached clips (default: true)."],
+                    "padding": ["type": "number", "description": "Screen-point padding around the framed bounds (default: 100, range 20..400)."],
+                    "max_scale": ["type": "number", "description": "Maximum zoom scale when framing (default: 2.0, range 0.1..8.0)."],
+                    "animate": ["type": "boolean", "description": "Smoothly animate the camera transition (default: true)."],
+                ],
+            ],
+        ],
+        [
+            "name": "get_selection_context",
+            "description": "Inspect the human's current focus on the canvas: selected items (with active transcripts and markers), selected groups, playhead position and nearby markers, active timeline, same-layer and cross-layer neighboring clips, and surrounding transcript.",
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "neighbor_count": ["type": "integer", "description": "Number of preceding and following clips on the same layer to include per anchor clip (default: 1, range 0..5)."],
+                    "include_words": ["type": "boolean", "description": "Include word-level timestamps in transcript segments (default: true)."],
+                ],
+            ],
+        ],
+        [
+            "name": "toggle_transcript_panel",
+            "description": "Show, hide, or toggle the floating Timeline Transcript panel, optionally selecting a specific Timeline block.",
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "visible": ["type": "boolean", "description": "Set to true to show or false to hide the panel. Omit to toggle current visibility."],
+                    "timeline_id": ["type": "string", "description": "Optional Timeline block UUID to display in the transcript panel when shown."],
+                ],
+            ],
+        ],
     ]
 }
 

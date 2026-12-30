@@ -220,6 +220,14 @@ final class SettingsAccessory: NSTitlebarAccessoryViewController {
         popover.behavior = .transient
         popover.contentViewController = SettingsViewController()
 
+        let transcriptImage = NSImage(systemSymbolName: "text.quote", accessibilityDescription: "Timeline Transcript")!
+        let transcriptButton = NSButton(image: transcriptImage, target: nil, action: #selector(CanvasView.toggleTranscriptPanel(_:)))
+        transcriptButton.isBordered = false
+        transcriptButton.imagePosition = .imageOnly
+        transcriptButton.symbolConfiguration = .init(pointSize: 14, weight: .regular)
+        transcriptButton.contentTintColor = .secondaryLabelColor
+        transcriptButton.toolTip = "Timeline Transcript (⇧⌘T)"
+
         let previewImage = NSImage(systemSymbolName: "pip", accessibilityDescription: "Floating Preview")!
         let previewButton = NSButton(image: previewImage, target: nil, action: #selector(CanvasView.togglePreview(_:)))
         previewButton.isBordered = false
@@ -228,9 +236,11 @@ final class SettingsAccessory: NSTitlebarAccessoryViewController {
         previewButton.contentTintColor = .secondaryLabelColor
         previewButton.toolTip = "Floating Preview (P)"
 
-        let container = NSView(frame: NSRect(x: 0, y: 0, width: 68, height: 28))
-        previewButton.frame = NSRect(x: 6, y: 2, width: 24, height: 24)
-        button.frame = NSRect(x: 34, y: 2, width: 24, height: 24)
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 96, height: 28))
+        transcriptButton.frame = NSRect(x: 6, y: 2, width: 24, height: 24)
+        previewButton.frame = NSRect(x: 34, y: 2, width: 24, height: 24)
+        button.frame = NSRect(x: 62, y: 2, width: 24, height: 24)
+        container.addSubview(transcriptButton)
         container.addSubview(previewButton)
         container.addSubview(button)
         view = container
