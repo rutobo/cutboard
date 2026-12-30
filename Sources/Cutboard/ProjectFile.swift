@@ -43,6 +43,7 @@ struct CutboardProjectFile: Codable {
         var duration: Double
         var audio: AudioLink?
         var subtitles: [TranscriptSegment]?
+        var timelineBaseY: Double?
     }
 
     struct Group: Codable {
@@ -55,7 +56,14 @@ struct CutboardProjectFile: Codable {
     var version: Int = 1
     var frameRateTitle: String
     var hideClipNames: Bool
+    var showSubtitles: Bool?
     var camera: Camera
     var items: [Item]
     var groups: [Group]
+}
+
+extension TranscriptSegment: Equatable {
+    static func == (lhs: TranscriptSegment, rhs: TranscriptSegment) -> Bool {
+        lhs.start == rhs.start && lhs.end == rhs.end && lhs.text == rhs.text
+    }
 }

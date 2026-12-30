@@ -13,7 +13,7 @@ final class CanvasItem {
     /// All clip operations require `.ready`, so they skip timeline blocks.
     enum State { case loading, ready, failed, block }
 
-    let id = UUID()
+    let id: UUID
     let url: URL
     let asset: AVURLAsset
     let layer = CALayer()
@@ -36,8 +36,10 @@ final class CanvasItem {
 
     /// Video or detached audio.
     enum Kind { case video, audio }
+    enum SubclipAudioMode { case inherit, mute, audioOnly }
     private(set) var kind: Kind = .video
     var isAudio: Bool { kind == .audio }
+    private(set) var hasNativeAudio: Bool = false
 
     /// Clip audio. Video clips default to their own track (nil if silent
     /// or detached). Audio clips always have one.
@@ -71,6 +73,13 @@ final class CanvasItem {
     }
     /// Title of the Timeline block (renamed via double-click).
     var title = "Timeline"
+    /// Base Y coordinate of the Timeline block (for primary track placement).
+    var timelineBaseY: CGFloat = 0
+    /// Vertical corridor bounds (world Y) remembered for a Timeline block's attached tracks.
+    var trackEnvelopeTop: CGFloat = 0
+    var trackEnvelopeBottom: CGFloat = 0
+    /// Explicit semantic track layer for clips attached to a timeline (0 = primary, +1/+2 = above, -1/-2 = below).
+    var trackLayer: Int? = nil
     /// Whether the Timeline block height has been auto-fitted to its attached track.
     var timelineAutoSized = false
     /// How far the block visually extends above its frame (world units): set by the canvas
@@ -89,14 +98,53 @@ final class CanvasItem {
     static let timelineSize = CGSize(width: Timeline.width(forSeconds: 11), height: Timeline.defaultClipHeight)
 
     /// Black "Timeline" block. The label is drawn by the canvas.
-    init(timelineAt origin: CGPoint) {
+    init(id: UUID = UUID(), timelineAt origin: CGPoint) {
+        self.id = id
         url = URL(string: "timeline://block")!
         asset = AVURLAsset(url: url) // never loaded — placeholder only
         frame = CGRect(origin: origin, size: Self.timelineSize)
+        timelineBaseY = origin.y
+        trackEnvelopeTop = origin.y
+        trackEnvelopeBottom = origin.y + Timeline.defaultClipHeight * 1.5
         state = .block
         setupLayer()
         layer.backgroundColor = NSColor.black.cgColor
         syncLayer()
+    }
+
+    /// Auto-fit a Timeline block to its attached clips without ever mutating `timelineBaseY`.
+    func applyTimelineAutoFit(top: CGFloat, bottom: CGFloat) {
+        let target = CGRect(
+            x: frame.minX,
+            y: top,
+            width: frame.width,
+            height: max(Self.timelineSize.height, bottom - top)
+        )
+        if frame != target { frame = target }
+        timelineAutoSized = true
+        trackEnvelopeTop = min(timelineBaseY, top)
+        trackEnvelopeBottom = max(timelineBaseY + Timeline.defaultClipHeight * 1.5, bottom)
+    }
+
+    /// Reset an empty Timeline block back to its default size at `timelineBaseY`.
+    func applyTimelineEmpty() {
+        let target = CGRect(
+            x: frame.minX,
+            y: timelineBaseY,
+            width: Self.timelineSize.width,
+            height: Self.timelineSize.height
+        )
+        if frame != target { frame = target }
+        timelineAutoSized = false
+        visualTopExtension = 0
+        trackEnvelopeTop = timelineBaseY
+        trackEnvelopeBottom = timelineBaseY + Timeline.defaultClipHeight * 1.5
+    }
+
+    /// Expand a Timeline block's vertical corridor to cover a newly placed clip.
+    func expandTrackEnvelope(for clipFrame: CGRect) {
+        trackEnvelopeTop = min(trackEnvelopeTop, clipFrame.minY)
+        trackEnvelopeBottom = max(trackEnvelopeBottom, clipFrame.maxY)
     }
 
     // MARK: Filmstrip state
@@ -126,7 +174,8 @@ final class CanvasItem {
     }()
 
     /// - Parameter origin: top-left corner; left edge is the clip start on the time axis.
-    init(url: URL, origin: CGPoint) {
+    init(id: UUID = UUID(), url: URL, origin: CGPoint) {
+        self.id = id
         self.url = url
         self.asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
         // Placeholder 10-second width until duration is loaded.
@@ -137,7 +186,8 @@ final class CanvasItem {
     }
 
     /// Audio file (mp3, wav, m4a…) — starts as an audio clip. Duration is loaded in `load()`.
-    init(audioFileAt url: URL, origin: CGPoint) {
+    init(id: UUID = UUID(), audioFileAt url: URL, origin: CGPoint) {
+        self.id = id
         self.url = url
         self.asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
         self.frame = CGRect(origin: origin,
@@ -149,7 +199,8 @@ final class CanvasItem {
     }
 
     /// Slice of an already-loaded clip (for razor cut): same file and asset, different range.
-    private init(pieceOf parent: CanvasItem, sourceStart: Double, duration: Double, frame: CGRect) {
+    private init(id: UUID = UUID(), pieceOf parent: CanvasItem, sourceStart: Double, duration: Double, frame: CGRect) {
+        self.id = id
         url = parent.url
         asset = parent.asset
         self.frame = frame
@@ -158,6 +209,7 @@ final class CanvasItem {
         fileDuration = parent.fileDuration
         aspect = parent.aspect
         state = parent.state
+        hasNativeAudio = parent.hasNativeAudio
         poster = parent.poster
         // Thumbnails are keyed by file timestamp — shared across pieces of the same file.
         thumbs = parent.thumbs
@@ -166,14 +218,114 @@ final class CanvasItem {
         // Right piece keeps the same audio, shifted so time 0 aligns with the cut point.
         audio = parent.audio?.shifted(by: sourceStart - parent.sourceStart)
         subtitles = parent.subtitles
+        trackLayer = parent.trackLayer
         setupLayer()
         if kind == .audio { styleAsAudio() }
         syncLayer()
         relayout()
     }
 
+    /// Non-destructive subclip derived from a loaded donor clip (or source file).
+    init(
+        id: UUID = UUID(),
+        subclipOf donor: CanvasItem,
+        sourceStart: Double,
+        duration: Double,
+        origin: CGPoint,
+        audioMode: SubclipAudioMode,
+        sourceFromPath: Bool = false
+    ) {
+        self.id = id
+        url = donor.url
+        asset = donor.asset
+        fileDuration = donor.fileDuration
+        aspect = donor.aspect
+        state = .ready
+        hasNativeAudio = donor.hasNativeAudio
+        self.sourceStart = sourceStart
+        self.duration = duration
+
+        let resolvedKind: Kind
+        let resolvedAudio: LinkedAudio?
+        switch audioMode {
+        case .audioOnly:
+            resolvedKind = .audio
+            if !sourceFromPath, let donorAudio = donor.audio {
+                resolvedAudio = donorAudio.shifted(by: sourceStart - donor.sourceStart)
+            } else {
+                resolvedAudio = LinkedAudio(
+                    asset: donor.asset,
+                    url: donor.url,
+                    zero: sourceStart,
+                    rangeStart: 0,
+                    rangeEnd: donor.fileDuration
+                )
+            }
+        case .mute:
+            resolvedKind = .video
+            resolvedAudio = nil
+        case .inherit:
+            resolvedKind = donor.kind
+            if sourceFromPath {
+                if donor.hasNativeAudio {
+                    resolvedAudio = LinkedAudio(
+                        asset: donor.asset,
+                        url: donor.url,
+                        zero: sourceStart,
+                        rangeStart: 0,
+                        rangeEnd: donor.fileDuration
+                    )
+                } else {
+                    resolvedAudio = nil
+                }
+            } else {
+                resolvedAudio = donor.audio?.shifted(by: sourceStart - donor.sourceStart)
+            }
+        }
+
+        let hasAudible: Bool
+        if let a = resolvedAudio {
+            let a0 = max(0, a.rangeStart - a.zero)
+            let a1 = min(duration, a.rangeEnd - a.zero)
+            hasAudible = a1 > a0 + 1e-4
+        } else {
+            hasAudible = false
+        }
+
+        let width = Timeline.width(forSeconds: duration)
+        let height: CGFloat
+        if resolvedKind == .audio {
+            height = Timeline.secondWidth * 3
+        } else if !hasAudible {
+            height = Timeline.defaultClipHeight
+        } else if !sourceFromPath, donor.audibleRange != nil {
+            height = donor.frame.height
+        } else {
+            height = Timeline.defaultClipHeight * 1.5
+        }
+
+        self.kind = resolvedKind
+        self.audio = resolvedAudio
+        self.frame = CGRect(origin: origin, size: CGSize(width: width, height: height))
+        if resolvedKind == .video {
+            poster = donor.poster
+            thumbs = donor.thumbs
+            thumbOrder = donor.thumbOrder
+        }
+        subtitles = donor.subtitles
+        setupLayer()
+        if resolvedKind == .audio {
+            styleAsAudio()
+        } else if let poster {
+            layer.contents = poster
+        }
+        syncLayer()
+        relayout()
+    }
+
     /// Audio clip detached from a video: same file, audio only.
-    init(audioFrom link: LinkedAudio, sourceStart: Double, duration: Double, frame: CGRect) {
+    init(id: UUID = UUID(), audioFrom link: LinkedAudio, sourceStart: Double, duration: Double, frame: CGRect) {
+        self.id = id
         url = link.url
         asset = link.asset
         self.frame = frame
@@ -181,6 +333,7 @@ final class CanvasItem {
         self.duration = duration
         fileDuration = link.rangeEnd
         state = .ready
+        hasNativeAudio = true
         kind = .audio
         audio = LinkedAudio(asset: link.asset, url: link.url, zero: sourceStart,
                             rangeStart: link.rangeStart, rangeEnd: link.rangeEnd)
@@ -265,6 +418,7 @@ final class CanvasItem {
             }
             state = .ready
             if (try? await asset.loadTracks(withMediaType: .audio).first) != nil {
+                hasNativeAudio = true
                 audio = LinkedAudio(asset: asset, url: url, zero: 0, rangeStart: 0, rangeEnd: duration)
                 // Audio sits in a separate strip below the video: clip grows by 50%, video keeps its height.
                 if frame.height == Timeline.defaultClipHeight {
@@ -289,6 +443,7 @@ final class CanvasItem {
             }
             duration = cmDuration.seconds.isFinite ? cmDuration.seconds : 0
             fileDuration = duration
+            hasNativeAudio = true
             audio = LinkedAudio(asset: asset, url: url, zero: 0, rangeStart: 0, rangeEnd: duration)
             state = .ready
             // Width = duration, matching video clips.

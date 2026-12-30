@@ -130,7 +130,7 @@ enum MCPTools {
         ],
         [
             "name": "import_media",
-            "description": "Import one or more local video or audio files onto the canvas and wait until their metadata finishes loading. 1 second = 16 world units (Timeline.secondWidth). Optionally attach them after an existing item or to the right edge of a timeline block.",
+            "description": "Import one or more local video or audio files onto the canvas and wait until their metadata finishes loading. 1 second = 16 world units (Timeline.secondWidth). Supports semantic placement onto a timeline layer or relative to an existing item (chaining multiple files end-to-end).",
             "inputSchema": [
                 "type": "object",
                 "properties": [
@@ -141,8 +141,16 @@ enum MCPTools {
                     ],
                     "x": ["type": "number", "description": "Optional world X coordinate for the left edge."],
                     "y": ["type": "number", "description": "Optional world Y coordinate for the vertical center."],
-                    "timeline_id": ["type": "string", "description": "Optional Timeline block UUID to attach clips directly to its right edge."],
-                    "after_item_id": ["type": "string", "description": "Optional existing item UUID to place clips right after on the same track."],
+                    "timeline_id": ["type": "string", "description": "Optional Timeline block UUID to place clips on."],
+                    "layer": ["type": "integer", "description": "Optional semantic track layer when placing on a timeline (0 = primary, +1/+2 = above, -1/-2 = below; default: 0)."],
+                    "at_seconds": ["type": "number", "description": "Optional start time in seconds from the timeline origin (defaults to appending after the last clip on the layer)."],
+                    "after_item_id": ["type": "string", "description": "Optional existing item UUID to place clips immediately after on the same track."],
+                    "before_item_id": ["type": "string", "description": "Optional existing item UUID to place clips immediately before on the same track."],
+                    "above_item_id": ["type": "string", "description": "Optional existing item UUID to place clips flush above (B-roll / overlay)."],
+                    "below_item_id": ["type": "string", "description": "Optional existing item UUID to place clips flush below (audio bed / lower track)."],
+                    "gap_seconds": ["type": "number", "description": "Optional gap in seconds between chained clips or relative to after/before anchor (default: 0)."],
+                    "offset_seconds": ["type": "number", "description": "Optional horizontal offset in seconds relative to above/below anchor's start (default: 0)."],
+                    "quantize_to_frames": ["type": "boolean", "description": "Quantize placement offsets to the project frame rate (default: true)."],
                 ],
                 "required": ["paths"],
             ],
@@ -187,7 +195,7 @@ enum MCPTools {
         ],
         [
             "name": "move_items",
-            "description": "Move one or more items by a delta (dx, dy in world units) or place a single item at an absolute (x, y) world position. 1 second = 16 world units.",
+            "description": "Move one or more items by a delta (dx, dy in world units), to an absolute (x, y) world position, or using semantic placement relative to a timeline or another item. 1 second = 16 world units.",
             "inputSchema": [
                 "type": "object",
                 "properties": [
@@ -198,9 +206,19 @@ enum MCPTools {
                     ],
                     "dx": ["type": "number", "description": "Horizontal delta in world units."],
                     "dy": ["type": "number", "description": "Vertical delta in world units."],
-                    "x": ["type": "number", "description": "Absolute world X coordinate (when moving a single item or as anchor for the first item)."],
-                    "y": ["type": "number", "description": "Absolute world Y coordinate (when moving a single item or as anchor for the first item)."],
+                    "x": ["type": "number", "description": "Absolute world X coordinate (for the first item; other items preserve relative offsets)."],
+                    "y": ["type": "number", "description": "Absolute world Y coordinate (for the first item; other items preserve relative offsets)."],
                     "snap_to_grid": ["type": "boolean", "description": "Snap resulting positions to the 1-second grid (default: false)."],
+                    "timeline_id": ["type": "string", "description": "Optional Timeline block UUID to place the first item onto (other items follow by the same delta)."],
+                    "layer": ["type": "integer", "description": "Optional semantic track layer on the target timeline (0 = primary, +1/+2 = above, -1/-2 = below; default: 0)."],
+                    "at_seconds": ["type": "number", "description": "Optional start time in seconds on the target timeline."],
+                    "after_item_id": ["type": "string", "description": "Optional item UUID to place the first item after."],
+                    "before_item_id": ["type": "string", "description": "Optional item UUID to place the first item before."],
+                    "above_item_id": ["type": "string", "description": "Optional item UUID to place the first item flush above."],
+                    "below_item_id": ["type": "string", "description": "Optional item UUID to place the first item flush below."],
+                    "gap_seconds": ["type": "number", "description": "Optional gap in seconds for after_item_id/before_item_id (default: 0)."],
+                    "offset_seconds": ["type": "number", "description": "Optional horizontal offset in seconds for above_item_id/below_item_id (default: 0)."],
+                    "quantize_to_frames": ["type": "boolean", "description": "Quantize semantic placement offsets to the project frame rate (default: true)."],
                 ],
                 "required": ["ids"],
             ],
@@ -414,6 +432,206 @@ enum MCPTools {
             "name": "zoom_to_fit",
             "description": "Adjust the Cutboard viewport camera so all items fit on screen.",
             "inputSchema": ["type": "object", "properties": [:]],
+        ],
+        [
+            "name": "begin_transaction",
+            "description": "Start a transactional undo scope. Subsequent edits are grouped into a single Undo step upon commit_transaction, or completely reverted on rollback_transaction or inactivity timeout.",
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "name": ["type": "string", "description": "Undo action name (default: 'AI Edit')."],
+                    "timeout_seconds": ["type": "number", "description": "Inactivity timeout in seconds before automatic rollback (default: 120, clamped to 5..3600)."],
+                ],
+            ],
+        ],
+        [
+            "name": "commit_transaction",
+            "description": "Commit the active transaction, registering a single Undo step if the canvas changed.",
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "name": ["type": "string", "description": "Optional override for the Undo action name."],
+                ],
+            ],
+        ],
+        [
+            "name": "rollback_transaction",
+            "description": "Roll back the active transaction and restore the canvas to its state before begin_transaction.",
+            "inputSchema": ["type": "object", "properties": [:]],
+        ],
+        [
+            "name": "batch",
+            "description": "Execute multiple MCP tool calls sequentially inside a single Undo step. Atomic by default (rolls back all changes if any operation fails).",
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "operations": [
+                        "type": "array",
+                        "description": "Ordered list of tool calls to execute.",
+                        "items": [
+                            "type": "object",
+                            "properties": [
+                                "tool": ["type": "string", "description": "MCP tool name to invoke."],
+                                "arguments": ["type": "object", "description": "Arguments dictionary for the tool."],
+                            ],
+                            "required": ["tool"],
+                        ],
+                    ],
+                    "name": ["type": "string", "description": "Undo action name for the batch (default: 'AI Edit')."],
+                    "atomic": ["type": "boolean", "description": "If true (default), roll back all changes if any step fails."],
+                ],
+                "required": ["operations"],
+            ],
+        ],
+        [
+            "name": "save_project",
+            "description": "Save the current Cutboard project headlessly to a .cutboard file (creating parent directories if needed).",
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "path": ["type": "string", "description": "Optional destination path (.cutboard is appended if no extension). Defaults to the current project path."],
+                ],
+            ],
+        ],
+        [
+            "name": "open_project",
+            "description": "Load a saved .cutboard project file headlessly, restoring items, groups, camera, and settings.",
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "path": ["type": "string", "description": "Absolute path to the .cutboard file."],
+                ],
+                "required": ["path"],
+            ],
+        ],
+        [
+            "name": "create_subclip",
+            "description": "Create a non-destructive subclip from an existing canvas clip ('source_id') or a local media file ('path') using a source time range, without modifying the source clip. Supports semantic placement onto any timeline layer or relative to another item.",
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "source_id": ["type": "string", "description": "UUID of an existing ready clip on the canvas."],
+                    "path": ["type": "string", "description": "Absolute path to a local video or audio file (used if 'source_id' is omitted)."],
+                    "start": ["type": "number", "description": "Start time in source-file seconds."],
+                    "end": ["type": "number", "description": "End time in source-file seconds."],
+                    "duration": ["type": "number", "description": "Subclip duration in seconds (used if 'end' is omitted)."],
+                    "audio_only": ["type": "boolean", "description": "Create an audio-only subclip (default: false)."],
+                    "mute_audio": ["type": "boolean", "description": "Create a muted video subclip with no audio (default: false)."],
+                    "quantize_to_frames": ["type": "boolean", "description": "Quantize start, duration, and placement offsets to the project frame rate (default: true)."],
+                    "x": ["type": "number", "description": "Optional world X coordinate for the left edge."],
+                    "y": ["type": "number", "description": "Optional world Y coordinate for the top edge."],
+                    "timeline_id": ["type": "string", "description": "Optional Timeline block UUID to place the subclip on."],
+                    "layer": ["type": "integer", "description": "Optional semantic track layer on the timeline (0 = primary, +1/+2 = above, -1/-2 = below; default: 0)."],
+                    "at_seconds": ["type": "number", "description": "Optional start time in seconds on the timeline (defaults to appending on the layer)."],
+                    "after_item_id": ["type": "string", "description": "Optional existing item UUID to place the subclip immediately after."],
+                    "before_item_id": ["type": "string", "description": "Optional existing item UUID to place the subclip immediately before."],
+                    "above_item_id": ["type": "string", "description": "Optional existing item UUID to place the subclip flush above."],
+                    "below_item_id": ["type": "string", "description": "Optional existing item UUID to place the subclip flush below."],
+                    "gap_seconds": ["type": "number", "description": "Optional gap in seconds for after_item_id/before_item_id (default: 0)."],
+                    "offset_seconds": ["type": "number", "description": "Optional horizontal offset in seconds for above_item_id/below_item_id (default: 0)."],
+                ],
+            ],
+        ],
+        [
+            "name": "place_clip",
+            "description": "Place an existing ready clip using semantic coordinates: onto a timeline layer (at a specific time or appended), flush after/before/above/below another item, or at explicit world coordinates.",
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "id": ["type": "string", "description": "UUID of the ready clip to place."],
+                    "timeline_id": ["type": "string", "description": "Optional Timeline block UUID to place the clip on."],
+                    "layer": ["type": "integer", "description": "Semantic track layer on the timeline (0 = primary, +1/+2 = above, -1/-2 = below; default: 0)."],
+                    "at_seconds": ["type": "number", "description": "Optional start time in seconds on the timeline (defaults to appending on the layer)."],
+                    "after_item_id": ["type": "string", "description": "Optional item UUID to place this clip immediately after."],
+                    "before_item_id": ["type": "string", "description": "Optional item UUID to place this clip immediately before."],
+                    "above_item_id": ["type": "string", "description": "Optional item UUID to place this clip flush above."],
+                    "below_item_id": ["type": "string", "description": "Optional item UUID to place this clip flush below."],
+                    "gap_seconds": ["type": "number", "description": "Optional gap in seconds for after_item_id/before_item_id (default: 0)."],
+                    "offset_seconds": ["type": "number", "description": "Optional horizontal offset in seconds for above_item_id/below_item_id (default: 0)."],
+                    "x": ["type": "number", "description": "Optional explicit world X coordinate."],
+                    "y": ["type": "number", "description": "Optional explicit world Y coordinate."],
+                    "quantize_to_frames": ["type": "boolean", "description": "Quantize placement offsets to the project frame rate (default: true)."],
+                ],
+                "required": ["id"],
+            ],
+        ],
+        [
+            "name": "assemble_timeline",
+            "description": "Declaratively assemble a multi-layer timeline from an ordered list of source segments in a single atomic Undo step. Can create a new timeline, replace all clips on an existing timeline, or append segments to an existing timeline with 0.0pt flush layer alignment and frame-accurate durations.",
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "timeline_id": ["type": "string", "description": "Existing Timeline block UUID (required for 'replace' and 'append' modes; omit for 'create')."],
+                    "title": ["type": "string", "description": "Optional title for the created or updated Timeline block."],
+                    "mode": [
+                        "type": "string",
+                        "enum": ["create", "replace", "append"],
+                        "description": "Assembly mode: 'create' (default when timeline_id omitted), 'replace' (default when timeline_id provided), or 'append'.",
+                    ],
+                    "x": ["type": "number", "description": "Optional world X coordinate for a newly created Timeline block."],
+                    "y": ["type": "number", "description": "Optional world Y coordinate for a newly created Timeline block."],
+                    "quantize_to_frames": ["type": "boolean", "description": "Quantize segment starts, durations, and positions to the project frame rate (default: true)."],
+                    "segments": [
+                        "type": "array",
+                        "description": "Ordered non-empty array of segments to assemble.",
+                        "items": [
+                            "type": "object",
+                            "properties": [
+                                "source_id": ["type": "string", "description": "UUID of an existing ready clip on the canvas."],
+                                "path": ["type": "string", "description": "Absolute path to a local video or audio file."],
+                                "start": ["type": "number", "description": "Start time in source-file seconds."],
+                                "end": ["type": "number", "description": "End time in source-file seconds."],
+                                "duration": ["type": "number", "description": "Segment duration in seconds (used if 'end' is omitted)."],
+                                "layer": ["type": "integer", "description": "Semantic track layer (0 = primary, +1/+2 = above, -1/-2 = below; default: 0)."],
+                                "at_seconds": ["type": "number", "description": "Optional explicit timeline start time in seconds (defaults to appending on the layer)."],
+                                "gap_seconds": ["type": "number", "description": "Optional gap in seconds before this segment when appending on the layer (default: 0)."],
+                                "audio_only": ["type": "boolean", "description": "Use only the audio track (default: false)."],
+                                "mute_audio": ["type": "boolean", "description": "Mute the clip's audio track (default: false)."],
+                            ],
+                        ],
+                    ],
+                ],
+                "required": ["segments"],
+            ],
+        ],
+        [
+            "name": "ripple_delete",
+            "description": "Delete clips or a timeline time range and automatically ripple-shift downstream clips left to close the removed time, preserving sync across layers. Supports clip-ID mode ('ids') and timeline time-range mode ('start_seconds' + 'end_seconds').",
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "ids": [
+                        "type": "array",
+                        "items": ["type": "string"],
+                        "description": "Clip UUIDs to ripple-delete (mutually exclusive with start_seconds/end_seconds).",
+                    ],
+                    "timeline_id": ["type": "string", "description": "Optional Timeline block UUID for time-range mode (defaults to selected or sole timeline)."],
+                    "start_seconds": ["type": "number", "description": "Start of timeline range to cut and ripple-delete, in seconds (mutually exclusive with 'ids')."],
+                    "end_seconds": ["type": "number", "description": "End of timeline range to cut and ripple-delete, in seconds (mutually exclusive with 'ids')."],
+                    "scope": [
+                        "type": "string",
+                        "enum": ["timeline", "track"],
+                        "description": "Shift all layers on the timeline ('timeline') or only the affected track/layer ('track').",
+                    ],
+                    "layer": ["type": "integer", "description": "Required in time-range mode when scope is 'track'."],
+                    "split_overlapping_layers": ["type": "boolean", "description": "In clip-ID mode with timeline scope, also split and remove overlapping spans on other layers (default: false)."],
+                    "quantize_to_frames": ["type": "boolean", "description": "Quantize range boundaries and auto-split points to the project frame rate (default: true)."],
+                ],
+            ],
+        ],
+        [
+            "name": "close_gaps",
+            "description": "Close horizontal gaps on a timeline. In whole-timeline mode (layer omitted), removes only full-timeline gaps where no layer has content so multi-layer sync is preserved. In single-layer mode ('layer' set), compacts clips on that layer left-to-right.",
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "timeline_id": ["type": "string", "description": "Optional Timeline block UUID (defaults to selected or sole timeline)."],
+                    "layer": ["type": "integer", "description": "Optional specific layer to compact (omit for sync-preserving whole-timeline gap closing)."],
+                    "min_gap_seconds": ["type": "number", "description": "Only close gaps at least this wide in seconds (default: 0)."],
+                    "close_leading_gap": ["type": "boolean", "description": "Also close any gap between the timeline start (0s) and the first clip (default: true)."],
+                    "quantize_to_frames": ["type": "boolean", "description": "Quantize min_gap_seconds to the project frame rate (default: true)."],
+                ],
+            ],
         ],
     ]
 }

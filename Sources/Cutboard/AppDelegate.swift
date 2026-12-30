@@ -37,7 +37,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let args = CommandLine.arguments.dropFirst()
             .filter { !$0.hasPrefix("-") }
             .map { URL(fileURLWithPath: $0) }
-        if !args.isEmpty { canvas.importVideos(args) }
+        if !args.isEmpty { openURLs(args) }
 
         let server = MCPIPCServer { [weak canvas] name, toolArgs in
             guard let canvas else {
@@ -56,7 +56,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
-        canvas?.importVideos(urls)
+        openURLs(urls)
+    }
+
+    private func openURLs(_ urls: [URL]) {
+        guard let canvas else { return }
+        let projects = urls.filter { $0.pathExtension.lowercased() == "cutboard" }
+        let media = urls.filter { $0.pathExtension.lowercased() != "cutboard" }
+        if let projectURL = projects.first {
+            Task { @MainActor in
+                _ = try? await canvas.loadProjectHeadless(from: projectURL)
+                if !media.isEmpty {
+                    canvas.importVideos(media)
+                }
+            }
+        } else if !media.isEmpty {
+            canvas.importVideos(media)
+        }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }

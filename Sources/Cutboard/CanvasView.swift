@@ -15,20 +15,20 @@ final class CanvasView: NSView {
 
     // MARK: Camera
 
-    private(set) var scale: CGFloat = 1
-    private(set) var offset: CGPoint = .zero
+    var scale: CGFloat = 1
+    var offset: CGPoint = .zero
     private let minScale: CGFloat = 0.02
     private let maxScale: CGFloat = 64
 
     // MARK: Content
 
-    private var items: [CanvasItem] = []
-    private var selection: Set<UUID> = []
-    private var hoveredID: UUID?
+    var items: [CanvasItem] = []
+    var selection: Set<UUID> = []
+    var hoveredID: UUID?
 
-    private let worldLayer = CALayer()
+    let worldLayer = CALayer()
     private let overlayLayer = CALayer()
-    private var labels: [UUID: CATextLayer] = [:]
+    var labels: [UUID: CATextLayer] = [:]
     private let selectionOutline = CAShapeLayer()
     private let hoverOutline = CAShapeLayer()
     private let zoomBadge = CATextLayer()
@@ -40,16 +40,16 @@ final class CanvasView: NSView {
     private let clipSnapDistance: CGFloat = 10
     private var infoPopover: NSPopover?
     private var previewPanel: PreviewPanel?
-    private var currentProjectURL: URL?
+    var currentProjectURL: URL?
 
     /// Pinned yellow line (playhead): clip and time within it.
-    private var playhead: (itemID: UUID, time: Double)?
+    var playhead: (itemID: UUID, time: Double)?
     private let playheadLine = CALayer()
     private let hoverLine = CALayer()
     /// Space was held to pan the canvas — releasing it will not toggle playback.
     private var spaceUsedForPan = false
     /// Currently playing clip chain and the composition build task.
-    private var playingChain: [CanvasItem] = []
+    var playingChain: [CanvasItem] = []
     /// Left edge (world) of the playing composition — playback time starts here.
     private var playingOriginX: CGFloat = 0
     private var playbackTask: Task<Void, Never>?
@@ -72,14 +72,14 @@ final class CanvasView: NSView {
     /// Cache of a single current composition so repeated Play/Pause and timeline scrubbing
     /// work instantaneously without rebuilding `AVMutableComposition`.
     private var cachedSequence: CachedSequence?
-    private let miniPlayer = MiniPlayer()
+    let miniPlayer = MiniPlayer()
 
     // MARK: Interaction
 
     private enum Drag {
         case none
         case pan(last: CGPoint)
-        case move(startWorld: CGPoint, origins: [UUID: CGPoint])
+        case move(startWorld: CGPoint, origins: [UUID: CGPoint], timelineBases: [UUID: (baseY: CGFloat, envTop: CGFloat, envBottom: CGFloat)])
         case resize(itemID: UUID, edge: Edge)
         /// Trimming from the left/right edge (as in classic NLEs).
         case trim(TrimState)
@@ -93,18 +93,25 @@ final class CanvasView: NSView {
     }
 
     /// A group of clips ("zone"): moves and selects as a single unit.
-    private struct CanvasGroup: Equatable {
-        let id = UUID()
+    struct CanvasGroup: Equatable {
+        let id: UUID
         var name: String
         var members: Set<UUID>
-        var colorIndex = 0
+        var colorIndex: Int
+
+        init(id: UUID = UUID(), name: String, members: Set<UUID>, colorIndex: Int = 0) {
+            self.id = id
+            self.name = name
+            self.members = members
+            self.colorIndex = colorIndex
+        }
     }
-    private var groups: [CanvasGroup] = []
-    private var groupCounter = 0
+    var groups: [CanvasGroup] = []
+    var groupCounter = 0
 
     // MARK: Undo state
 
-    private struct ItemState: Equatable {
+    struct ItemState: Equatable {
         let id: UUID
         let frame: CGRect
         let sourceStart: Double
@@ -115,15 +122,34 @@ final class CanvasView: NSView {
         let title: String
         /// Clip audio state (detached, replaced, or original).
         let audio: LinkedAudio?
+        /// Clip subtitles (timecodes in source-file seconds).
+        let subtitles: [TranscriptSegment]
+        /// Base Y coordinate of a Timeline block (0 for clips).
+        let timelineBaseY: CGFloat
+        /// Track corridor bounds for a Timeline block (0 for clips).
+        let trackEnvelopeTop: CGFloat
+        let trackEnvelopeBottom: CGFloat
+        /// Explicit semantic track layer for clips (nil for Timeline blocks).
+        let trackLayer: Int?
     }
-    private struct Snapshot: Equatable {
+    struct Snapshot: Equatable {
         let items: [ItemState]
         let groups: [CanvasGroup]
         let groupCounter: Int
     }
+    struct UndoTransaction {
+        let id: UUID
+        var name: String
+        let initialSnapshot: Snapshot
+        var opCount: Int = 0
+        let timeoutSeconds: Double
+        var timeoutTask: Task<Void, Never>?
+    }
+    var activeTransaction: UndoTransaction?
+    var suppressUndoDepth: Int = 0
     /// Every clip ever created: a deleted clip is restored as the same object
     /// (preserving its layers and loaded frames).
-    private var registry: [UUID: CanvasItem] = [:]
+    var registry: [UUID: CanvasItem] = [:]
     /// State before a drag began (move, resize height, trim).
     private var dragSnapshot: (snapshot: Snapshot, name: String)?
     /// Group currently open for editing (double-click). Only inside it can clips
@@ -164,7 +190,7 @@ final class CanvasView: NSView {
     private var drag: Drag = .none
     private var spaceHeld = false
     private var lastMouse: CGPoint?
-    private var didInitialCenter = false
+    var didInitialCenter = false
 
     private let accent = NSColor(calibratedRed: 0.05, green: 0.6, blue: 1, alpha: 1)
     /// Single corner radius for all objects — clips, Timeline blocks, frames, badges.
@@ -378,7 +404,7 @@ final class CanvasView: NSView {
         var ids = Set(playingChain.map(\.id))
         if let id = hoveredID { ids.insert(id) }
         switch drag {
-        case .move(_, let origins): ids.formUnion(origins.keys)
+        case .move(_, let origins, _): ids.formUnion(origins.keys)
         case .resize(let id, _): ids.insert(id)
         case .trim(let st): ids.insert(st.itemID)
         default: break
@@ -425,22 +451,22 @@ final class CanvasView: NSView {
     /// Fit Timeline blocks to their attached tracks: frame spans from the top of the highest clip
     /// to the bottom of the lowest, and visually extends upward by the ruler height (in screen points)
     /// so its top is always flush with the ruler. An empty block returns to its default height.
-    private func syncTimelineBlocks() {
+    func syncTimelineBlocks() {
         let rulerBand = (timelineRulerHeight + 2) / scale
         for block in items where block.isTimeline {
             let clips = attachedClips(to: block).filter { $0.frame.maxX > block.frame.maxX + 0.01 }
-            guard let top = clips.map(\.frame.minY).min(), let bottom = clips.map(\.frame.maxY).max() else {
-                block.visualTopExtension = 0
-                if block.timelineAutoSized {
-                    block.timelineAutoSized = false
-                    block.frame.size.height = CanvasItem.timelineSize.height
-                }
+            guard let clipsTop = clips.map(\.frame.minY).min(),
+                  let clipsBottom = clips.map(\.frame.maxY).max() else {
+                block.applyTimelineEmpty()
                 continue
             }
-            let target = CGRect(x: block.frame.minX, y: top, width: block.frame.width, height: bottom - top)
-            if block.frame != target { block.frame = target }
-            block.timelineAutoSized = true
-            block.visualTopExtension = rulerBand
+            let top = min(block.timelineBaseY, clipsTop)
+            let bottom = max(block.timelineBaseY + Timeline.defaultClipHeight, clipsBottom)
+            block.applyTimelineAutoFit(top: top, bottom: bottom)
+            // Tighten the corridor to the current clips so dragging a clip far away shrinks it immediately.
+            block.trackEnvelopeTop = min(block.timelineBaseY, clipsTop)
+            block.trackEnvelopeBottom = max(block.timelineBaseY + Timeline.defaultClipHeight * 1.5, clipsBottom)
+            block.visualTopExtension = max(0, block.frame.minY - (clipsTop - rulerBand))
         }
     }
 
@@ -572,7 +598,7 @@ final class CanvasView: NSView {
 
     // MARK: - Camera
 
-    private func applyCamera() {
+    func applyCamera() {
         noAnimation {
             var t = CATransform3DMakeTranslation(offset.x, offset.y, 0)
             t = CATransform3DScale(t, scale, scale, 1)
@@ -585,7 +611,7 @@ final class CanvasView: NSView {
     }
 
     /// Load filmstrip frames for clips on screen (with edge padding).
-    private func updateFilmstrips() {
+    func updateFilmstrips() {
         let margin = bounds.width * 0.25
         let a = toWorld(CGPoint(x: bounds.minX - margin, y: bounds.minY - margin))
         let b = toWorld(CGPoint(x: bounds.maxX + margin, y: bounds.maxY + margin))
@@ -598,11 +624,11 @@ final class CanvasView: NSView {
                width: r.width * scale, height: r.height * scale)
     }
 
-    private func toWorld(_ p: CGPoint) -> CGPoint {
+    func toWorld(_ p: CGPoint) -> CGPoint {
         CGPoint(x: (p.x - offset.x) / scale, y: (p.y - offset.y) / scale)
     }
 
-    private var viewCenter: CGPoint { CGPoint(x: bounds.midX, y: bounds.midY) }
+    var viewCenter: CGPoint { CGPoint(x: bounds.midX, y: bounds.midY) }
 
     /// Zoom while keeping the world point under `anchor` (cursor or screen center) fixed.
     private func zoom(to newScale: CGFloat, around anchor: CGPoint) {
@@ -639,7 +665,7 @@ final class CanvasView: NSView {
 
     // MARK: - Overlay
 
-    private func updateOverlay() {
+    func updateOverlay() {
         syncTimelineBlocks()
         needsDisplay = true // clip rulers are drawn together with the grid
         let s = window?.backingScaleFactor ?? 2
@@ -742,7 +768,7 @@ final class CanvasView: NSView {
     private func clipChains() -> [[CanvasItem]] {
         let ready = items.filter { $0.state == .ready && $0.duration > 0 }
         func next(_ a: CanvasItem) -> CanvasItem? {
-            ready.first { $0 !== a && abs($0.frame.minX - a.frame.maxX) < 0.01 && abs($0.frame.minY - a.frame.minY) < 0.5 }
+            ready.first { $0 !== a && abs($0.frame.minX - a.frame.maxX) < 0.08 && abs($0.frame.minY - a.frame.minY) < 0.5 }
         }
         var hasPrev = Set<UUID>()
         for a in ready { if let b = next(a) { hasPrev.insert(b.id) } }
@@ -757,12 +783,12 @@ final class CanvasView: NSView {
 
     /// Clips connected to `item`: end-to-end chain on the same track plus clips
     /// stacked directly above/below (layers). This is what plays together.
-    private func component(of item: CanvasItem) -> [CanvasItem] {
+    func component(of item: CanvasItem) -> [CanvasItem] {
         let ready = items.filter { $0.state == .ready && $0.duration > 0 }
         guard ready.contains(where: { $0 === item }) else { return [item] }
         func linked(_ a: CanvasItem, _ b: CanvasItem) -> Bool {
             let f = a.frame, g = b.frame
-            let sameRow = abs(f.minY - g.minY) < 0.5 && (abs(f.maxX - g.minX) < 0.01 || abs(g.maxX - f.minX) < 0.01)
+            let sameRow = abs(f.minY - g.minY) < 0.5 && (abs(f.maxX - g.minX) < 0.08 || abs(g.maxX - f.minX) < 0.08)
             let overlapX = f.minX < g.maxX - 0.01 && g.minX < f.maxX - 0.01
             let stacked = overlapX && (abs(f.maxY - g.minY) < 0.5 || abs(g.maxY - f.minY) < 0.5)
             return sameRow || stacked
@@ -919,15 +945,24 @@ final class CanvasView: NSView {
     }
 
     private func startPlayback(item: CanvasItem, at time: Double) {
-        // Plays everything connected to the clip: abutting chain and stacked clips.
-        let clips = component(of: item)
-        let x0 = clips.map { $0.frame.minX }.min() ?? item.frame.minX
+        let clips: [CanvasItem]
+        let x0: CGFloat
+        let name: String
+        if let owner = ownerTimeline(of: item) {
+            x0 = owner.frame.maxX
+            clips = attachedClips(to: owner).filter { $0.frame.maxX > x0 + 0.01 }
+            name = owner.name
+        } else {
+            clips = component(of: item)
+            x0 = clips.map { $0.frame.minX }.min() ?? item.frame.minX
+            let first = clips.min { $0.frame.minX < $1.frame.minX } ?? item
+            name = clips.count == 1 ? first.name : "\(first.name) + \(clips.count - 1) more"
+        }
+        guard !clips.isEmpty else { NSSound.beep(); return }
         let total = Double(((clips.map { $0.frame.maxX }.max() ?? item.frame.maxX) - x0) / Timeline.secondWidth)
-        let at = Double((item.frame.minX - x0) / Timeline.secondWidth) + time
+        let at = max(0, Double((item.frame.minX - x0) / Timeline.secondWidth) + time)
         // Playhead is at the very end — start from the beginning.
         let start = at >= total - 1 / ProjectSettings.shared.frameRate.fps ? 0 : at
-        let first = clips.min { $0.frame.minX < $1.frame.minX } ?? item
-        let name = clips.count == 1 ? first.name : "\(first.name) + \(clips.count - 1) more"
         play(clips, originX: x0, from: start, name: name)
     }
 
@@ -978,14 +1013,22 @@ final class CanvasView: NSView {
     /// Show a clip frame via the cached composition (and warm it up ahead of time
     /// if not built yet — so the very first Space press starts immediately).
     private func scrubOrWarmSequence(clip: CanvasItem, at localTime: Double) {
-        let clips = component(of: clip)
-        let x0 = clips.map { $0.frame.minX }.min() ?? clip.frame.minX
+        let clips: [CanvasItem]
+        let x0: CGFloat
+        if let owner = ownerTimeline(of: clip) {
+            x0 = owner.frame.maxX
+            clips = attachedClips(to: owner).filter { $0.frame.maxX > x0 + 0.01 }
+        } else {
+            clips = component(of: clip)
+            x0 = clips.map { $0.frame.minX }.min() ?? clip.frame.minX
+        }
+        guard !clips.isEmpty else { return }
         let rate = ProjectSettings.shared.frameRate
         let layers = clips.map {
             SequenceBuilder.Layer(item: $0, start: Double(($0.frame.minX - x0) / Timeline.secondWidth), order: $0.frame.minY)
         }
         let key = sequenceKey(layers: layers, fps: rate.fps)
-        let compTime = Double((clip.frame.minX - x0) / Timeline.secondWidth) + localTime
+        let compTime = max(0, Double((clip.frame.minX - x0) / Timeline.secondWidth) + localTime)
 
         if let cached = cachedSequence, cached.key == key {
             warmSequenceTask?.cancel()
@@ -1006,7 +1049,7 @@ final class CanvasView: NSView {
             guard !self.miniPlayer.isPlaying, self.playbackTask == nil,
                   let ph = self.playhead, let phClip = self.item(with: ph.itemID),
                   clips.contains(where: { $0 === phClip }) else { return }
-            let target = Double((phClip.frame.minX - x0) / Timeline.secondWidth) + ph.time
+            let target = max(0, Double((phClip.frame.minX - x0) / Timeline.secondWidth) + ph.time)
             self.miniPlayer.scrubSequence(built.playerItem, to: target,
                                           total: built.total, aspect: built.aspect, bounds: self.bounds)
         }
@@ -1047,7 +1090,7 @@ final class CanvasView: NSView {
         updatePlayheadLines()
     }
 
-    private func stopPlayback() {
+    func stopPlayback() {
         needsDisplay = true // playing chain ruler hides
         playbackTask?.cancel()
         playbackTask = nil
@@ -1144,7 +1187,7 @@ final class CanvasView: NSView {
         updatePlayheadLines()
     }
 
-    private func updateHover() {
+    func updateHover() {
         guard case .none = drag, let p = lastMouse, !spaceHeld,
               window?.isKeyWindow == true, bounds.contains(p) else {
             if hoveredID != nil { hoveredID = nil; updateOutlines() }
@@ -1343,8 +1386,9 @@ final class CanvasView: NSView {
                 exitGroupEditing()
                 if event.modifierFlags.contains(.shift) { selection.formUnion(group.members) } else { selection = group.members }
                 let origins = moveOrigins()
+                let bases = moveTimelineBases(for: origins)
                 beginUndoableDrag("Move")
-                drag = .move(startWorld: w, origins: origins)
+                drag = .move(startWorld: w, origins: origins, timelineBases: bases)
             }
         } else if let item = hitTest(world: w) {
             if event.clickCount == 2 {
@@ -1380,8 +1424,9 @@ final class CanvasView: NSView {
             }
             if selection.contains(item.id) {
                 let origins = moveOrigins()
+                let bases = moveTimelineBases(for: origins)
                 beginUndoableDrag("Move")
-                drag = .move(startWorld: w, origins: origins)
+                drag = .move(startWorld: w, origins: origins, timelineBases: bases)
             }
         } else if let group = editingAreaHit(screen: p) {
             // Empty space inside an open group — selection marquee scoped to its clips.
@@ -1408,7 +1453,7 @@ final class CanvasView: NSView {
             offset.y += p.y - last.y
             drag = .pan(last: p)
             applyCamera()
-        case .move(let start, let origins):
+        case .move(let start, let origins, let timelineBases):
             miniPlayer.hide()
             let w = toWorld(p)
             let free = event.modifierFlags.contains(.command) // ⌘ disables snapping
@@ -1417,6 +1462,24 @@ final class CanvasView: NSView {
             for item in items {
                 if let o = origins[item.id] {
                     item.frame.origin = CGPoint(x: o.x + delta.width, y: o.y + delta.height)
+                    if item.isTimeline, let base = timelineBases[item.id] {
+                        item.timelineBaseY = base.baseY + delta.height
+                        item.trackEnvelopeTop = base.envTop + delta.height
+                        item.trackEnvelopeBottom = base.envBottom + delta.height
+                    }
+                }
+            }
+            if abs(delta.height) > 0.001 {
+                for item in items where !item.isTimeline && origins[item.id] != nil && item.trackLayer != nil {
+                    if let owner = ownerTimeline(of: item) {
+                        if timelineBases[owner.id] == nil,
+                           let layer = item.trackLayer,
+                           !isTrackLayerConsistent(layer, frame: item.frame, on: owner) {
+                            item.trackLayer = nil
+                        }
+                    } else {
+                        item.trackLayer = nil
+                    }
                 }
             }
             noAnimation { updateOverlay() }
@@ -1653,17 +1716,103 @@ final class CanvasView: NSView {
 
     // MARK: - Timeline block & export
 
-    /// Clips attached to the right side of the block (starting at the block's right edge),
-    /// along with everything connected to them: abutting chain and layers.
-    private func attachedClips(to block: CanvasItem) -> [CanvasItem] {
-        let f = block.frame
-        let seeds = items.filter {
-            $0.state == .ready && abs($0.frame.minX - f.maxX) < 0.5
-                && $0.frame.minY < f.maxY && $0.frame.maxY > f.minY
+    /// Clips attached to the right side of the block using the Corridor Fixpoint Algorithm.
+    /// Captures clips across horizontal gaps and stacked layers (+1/+2 above, -1/-2 below)
+    /// while respecting boundaries of other Timeline blocks.
+    func attachedClips(to block: CanvasItem) -> [CanvasItem] {
+        guard block.isTimeline else { return [] }
+        let x0 = block.frame.maxX
+        let baseY = block.timelineBaseY
+        var bandTop = min(baseY, block.trackEnvelopeTop)
+        var bandBottom = max(baseY + Timeline.defaultClipHeight * 1.5, block.trackEnvelopeBottom)
+
+        let otherBlocks = items.filter { $0 !== block && $0.isTimeline }
+        func blockVerticalRange(_ b: CanvasItem) -> (top: CGFloat, bottom: CGFloat) {
+            (min(b.timelineBaseY, b.frame.minY), max(b.timelineBaseY + Timeline.defaultClipHeight * 1.5, b.frame.maxY))
         }
+        func computeMaxXBound(top: CGFloat, bottom: CGFloat) -> CGFloat {
+            var bound = CGFloat.greatestFiniteMagnitude
+            for other in otherBlocks where other.frame.minX > x0 + 0.5 {
+                let r = blockVerticalRange(other)
+                if r.top <= bottom + 0.5 && r.bottom >= top - 0.5 {
+                    bound = min(bound, other.frame.minX)
+                }
+            }
+            return bound
+        }
+        func hasInterveningTimeline(before clip: CanvasItem) -> Bool {
+            for other in otherBlocks where other.frame.minX > x0 + 0.5 && other.frame.minX <= clip.frame.minX + 0.5 {
+                let r = blockVerticalRange(other)
+                if r.top <= clip.frame.maxY + 0.5 && r.bottom >= clip.frame.minY - 0.5 {
+                    return true
+                }
+            }
+            return false
+        }
+
+        var maxXBound = computeMaxXBound(top: bandTop, bottom: bandBottom)
+        let candidates = items.filter { !$0.isTimeline && $0.state == .ready && $0.duration > 0 }
+        var matchedIDs: Set<UUID> = []
         var result: [CanvasItem] = []
-        for seed in seeds {
-            for c in component(of: seed) where !result.contains(where: { $0 === c }) { result.append(c) }
+
+        var changed = true
+        while changed {
+            changed = false
+            for clip in candidates where !matchedIDs.contains(clip.id) {
+                let f = clip.frame
+                let horizOK = f.maxX > x0 + 0.01
+                    && f.minX < maxXBound - 0.5
+                    && (f.minX >= x0 - 0.5 || (f.minX < x0 && f.maxX > x0 + 0.01))
+                guard horizOK else { continue }
+                guard !hasInterveningTimeline(before: clip) else { continue }
+                let vertOK = f.minY <= bandBottom + 0.5 && f.maxY >= bandTop - 0.5
+                guard vertOK else { continue }
+
+                let group = [clip] + component(of: clip).filter {
+                    !$0.isTimeline && $0.state == .ready && $0.duration > 0
+                        && $0.frame.maxX > x0 + 0.01
+                        && $0.frame.minX < maxXBound - 0.5
+                        && !hasInterveningTimeline(before: $0)
+                }
+                var bandGrew = false
+                for c in group where matchedIDs.insert(c.id).inserted {
+                    result.append(c)
+                    changed = true
+                    if c.frame.minY < bandTop {
+                        bandTop = c.frame.minY
+                        bandGrew = true
+                    }
+                    if c.frame.maxY > bandBottom {
+                        bandBottom = c.frame.maxY
+                        bandGrew = true
+                    }
+                }
+                if bandGrew {
+                    maxXBound = computeMaxXBound(top: bandTop, bottom: bandBottom)
+                }
+            }
+        }
+
+        return result.sorted {
+            if abs($0.frame.minX - $1.frame.minX) > 0.0001 { return $0.frame.minX < $1.frame.minX }
+            if abs($0.frame.minY - $1.frame.minY) > 0.0001 { return $0.frame.minY < $1.frame.minY }
+            return $0.id.uuidString < $1.id.uuidString
+        }
+    }
+
+    /// Returns the Timeline block whose attached clips include `item`, if any.
+    func ownerTimeline(of item: CanvasItem) -> CanvasItem? {
+        guard !item.isTimeline else { return nil }
+        return items.first { block in
+            block.isTimeline && attachedClips(to: block).contains(where: { $0 === item })
+        }
+    }
+
+    /// Initial timeline vertical metadata captured at drag start to avoid floating-point drift.
+    private func moveTimelineBases(for origins: [UUID: CGPoint]) -> [UUID: (baseY: CGFloat, envTop: CGFloat, envBottom: CGFloat)] {
+        var result: [UUID: (baseY: CGFloat, envTop: CGFloat, envBottom: CGFloat)] = [:]
+        for item in items where item.isTimeline && origins[item.id] != nil {
+            result[item.id] = (item.timelineBaseY, item.trackEnvelopeTop, item.trackEnvelopeBottom)
         }
         return result
     }
@@ -1677,7 +1826,7 @@ final class CanvasView: NSView {
         return Dictionary(uniqueKeysWithValues: items.filter { ids.contains($0.id) }.map { ($0.id, $0.frame.origin) })
     }
 
-    private func targetBlock(_ sender: Any?) -> CanvasItem? {
+    func targetBlock(_ sender: Any?) -> CanvasItem? {
         if let item = (sender as? NSMenuItem)?.representedObject as? CanvasItem, item.isTimeline { return item }
         if let sel = items.first(where: { $0.isTimeline && selection.contains($0.id) }) { return sel }
         let blocks = items.filter(\.isTimeline)
@@ -1898,30 +2047,77 @@ final class CanvasView: NSView {
 
     // MARK: - Undo / Redo
 
-    private func snapshot() -> Snapshot {
-        Snapshot(items: items.map { ItemState(id: $0.id, frame: $0.frame, sourceStart: $0.sourceStart,
-                                              duration: $0.duration, ready: $0.state == .ready,
-                                              title: $0.isTimeline ? $0.title : "", audio: $0.audio) },
-                 groups: groups, groupCounter: groupCounter)
+    func snapshot() -> Snapshot {
+        Snapshot(items: items.map {
+            ItemState(
+                id: $0.id,
+                frame: $0.frame,
+                sourceStart: $0.sourceStart,
+                duration: $0.duration,
+                ready: $0.state == .ready,
+                title: $0.isTimeline ? $0.title : "",
+                audio: $0.audio,
+                subtitles: $0.subtitles,
+                timelineBaseY: $0.isTimeline ? $0.timelineBaseY : 0,
+                trackEnvelopeTop: $0.isTimeline ? $0.trackEnvelopeTop : 0,
+                trackEnvelopeBottom: $0.isTimeline ? $0.trackEnvelopeBottom : 0,
+                trackLayer: $0.isTimeline ? nil : $0.trackLayer
+            )
+        }, groups: groups, groupCounter: groupCounter)
     }
 
     /// Record state `before` as an undo step named `name`.
-    private func recordUndo(_ before: Snapshot, name: String) {
-        guard let um = window?.undoManager else { return }
-        um.registerUndo(withTarget: self) { target in
-            MainActor.assumeIsolated { target.restore(before, name: name) }
+    func recordUndo(_ before: Snapshot, name: String) {
+        if suppressUndoDepth > 0 { return }
+        if activeTransaction != nil {
+            activeTransaction?.opCount += 1
+            return
         }
-        um.setActionName(name)
+        pushUndoSnapshot(before, name: name)
+    }
+
+    func pushUndoSnapshot(_ before: Snapshot, name: String) {
+        guard let um = window?.undoManager else { return }
+        if !um.isUndoing && !um.isRedoing && um.groupingLevel == 0 {
+            let prevGroupsByEvent = um.groupsByEvent
+            um.groupsByEvent = false
+            um.beginUndoGrouping()
+            um.registerUndo(withTarget: self) { target in
+                MainActor.assumeIsolated { target.restore(before, name: name) }
+            }
+            um.setActionName(name)
+            um.endUndoGrouping()
+            um.groupsByEvent = prevGroupsByEvent
+        } else {
+            um.registerUndo(withTarget: self) { target in
+                MainActor.assumeIsolated { target.restore(before, name: name) }
+            }
+            um.setActionName(name)
+        }
+        window?.isDocumentEdited = true
+    }
+
+    func resetTransactionTimeout() {
+        guard var tx = activeTransaction else { return }
+        tx.timeoutTask?.cancel()
+        let txID = tx.id
+        let timeout = tx.timeoutSeconds
+        tx.timeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(timeout))
+            guard let self, !Task.isCancelled,
+                  let current = self.activeTransaction, current.id == txID else { return }
+            self.activeTransaction = nil
+            self.applySnapshot(current.initialSnapshot)
+        }
+        activeTransaction = tx
     }
 
     private func beginUndoableDrag(_ name: String) {
         dragSnapshot = (snapshot(), name)
     }
 
-    /// Apply a snapshot. Current state is registered as the inverse step —
-    /// so undo becomes redo and vice versa.
-    private func restore(_ snap: Snapshot, name: String) {
-        recordUndo(snapshot(), name: name)
+    /// Pure state restoration without touching `UndoManager`.
+    func applySnapshot(_ snap: Snapshot) {
         stopPlayback()
         warmSequenceTask?.cancel()
         warmSequenceTask = nil
@@ -1937,9 +2133,21 @@ final class CanvasView: NSView {
             guard let item = registry[st.id] else { return nil }
             if st.ready, item.state == .ready {
                 item.audio = st.audio
+                item.subtitles = st.subtitles
+                item.trackLayer = st.trackLayer
                 item.restore(sourceStart: st.sourceStart, duration: st.duration, frame: st.frame)
             } else {
-                if item.isTimeline { item.frame = st.frame; item.title = st.title } else { item.frame.origin = st.frame.origin }
+                if item.isTimeline {
+                    item.frame = st.frame
+                    item.title = st.title
+                    item.timelineBaseY = st.timelineBaseY
+                    item.trackEnvelopeTop = st.trackEnvelopeTop
+                    item.trackEnvelopeBottom = st.trackEnvelopeBottom
+                } else {
+                    item.frame.origin = st.frame.origin
+                    item.subtitles = st.subtitles
+                    item.trackLayer = st.trackLayer
+                }
             }
             return item
         }
@@ -1953,16 +2161,27 @@ final class CanvasView: NSView {
         if let ph = playhead, !keep.contains(ph.itemID) { playhead = nil }
         dropStaleEditing()
         hoveredID = nil
+        refreshActiveSubtitle()
         noAnimation { updateOverlay() }
         updateFilmstrips()
         updateHover()
     }
 
+    /// Apply a snapshot. Current state is registered as the inverse step —
+    /// so undo becomes redo and vice versa.
+    func restore(_ snap: Snapshot, name: String) {
+        pushUndoSnapshot(snapshot(), name: name)
+        applySnapshot(snap)
+    }
+
     @objc func undo(_ sender: Any?) { window?.undoManager?.undo() }
     @objc func redo(_ sender: Any?) { window?.undoManager?.redo() }
 
-    /// Not while dragging — otherwise undo would corrupt an in-progress action.
-    private var isIdle: Bool { if case .none = drag { return true } else { return false } }
+    /// Not while dragging or during an active MCP transaction — otherwise undo would corrupt an in-progress action.
+    var isIdle: Bool {
+        guard activeTransaction == nil else { return false }
+        if case .none = drag { return true } else { return false }
+    }
 
     // MARK: - Groups
 
@@ -2008,7 +2227,7 @@ final class CanvasView: NSView {
     }
 
     /// Open group disappeared (ungrouped / clips deleted) — exit group editing.
-    private func dropStaleEditing() {
+    func dropStaleEditing() {
         if let id = editingGroupID, !groups.contains(where: { $0.id == id }) { editingGroupID = nil }
     }
 
@@ -2236,7 +2455,11 @@ final class CanvasView: NSView {
             guard let self else { return }
             do {
                 let out = try await WhisperModelManager.shared.transcribe(url: url, start: start, duration: dur)
+                let before = self.snapshot()
                 self.applySubtitles(out.segments, to: clip, matchingURL: nil)
+                if before != self.snapshot() {
+                    self.recordUndo(before, name: "Transcribe")
+                }
             } catch {
                 if let window = self.window {
                     let alert = NSAlert()
@@ -2249,7 +2472,7 @@ final class CanvasView: NSView {
         }
     }
 
-    private func applySubtitles(_ segments: [TranscriptSegment], to clip: CanvasItem?, matchingURL url: URL?) {
+    func applySubtitles(_ segments: [TranscriptSegment], to clip: CanvasItem?, matchingURL url: URL?) {
         if let clip {
             clip.subtitles = segments
         } else if let url {
@@ -2286,16 +2509,22 @@ final class CanvasView: NSView {
         noAnimation { updateOverlay() }
     }
 
-    @objc func newProject(_ sender: Any?) {
+    /// Tear down all canvas content without adding a default timeline block.
+    func resetCanvasForProjectLoad() {
         stopPlayback()
         warmSequenceTask?.cancel()
         warmSequenceTask = nil
         cachedSequence = nil
         miniPlayer.detachAll()
         endRename(commit: false)
-        for item in items { item.layer.removeFromSuperlayer() }
-        for label in labels.values { label.removeFromSuperlayer() }
+        noAnimation {
+            for item in items { item.layer.removeFromSuperlayer() }
+            worldLayer.sublayers?.forEach { $0.removeFromSuperlayer() }
+            for label in labels.values { label.removeFromSuperlayer() }
+            for header in groupHeaders.values { header.layer.removeFromSuperlayer() }
+        }
         labels.removeAll()
+        groupHeaders.removeAll()
         items.removeAll()
         registry.removeAll()
         groups.removeAll()
@@ -2305,9 +2534,18 @@ final class CanvasView: NSView {
         hoveredID = nil
         hoveredEdge = nil
         playhead = nil
+        refreshActiveSubtitle(item: nil, localTime: 0)
+    }
+
+    @objc func newProject(_ sender: Any?) {
+        activeTransaction?.timeoutTask?.cancel()
+        activeTransaction = nil
+        resetCanvasForProjectLoad()
         currentProjectURL = nil
         window?.undoManager?.removeAllActions()
         window?.title = "Cutboard"
+        window?.representedURL = nil
+        window?.isDocumentEdited = false
         scale = 1
         offset = CGPoint(x: bounds.midX, y: bounds.midY)
         addDefaultTimeline()
@@ -2337,7 +2575,7 @@ final class CanvasView: NSView {
         }
     }
 
-    private func writeProject(to url: URL) {
+    func saveProjectHeadless(to url: URL) throws -> Int {
         let savedItems: [CutboardProjectFile.Item] = items.map { item in
             let kind: String
             if item.isTimeline { kind = "timeline" }
@@ -2360,7 +2598,8 @@ final class CanvasView: NSView {
                 sourceStart: item.sourceStart,
                 duration: item.duration,
                 audio: audio,
-                subtitles: item.subtitles.isEmpty ? nil : item.subtitles
+                subtitles: item.subtitles.isEmpty ? nil : item.subtitles,
+                timelineBaseY: item.isTimeline ? Double(item.timelineBaseY) : nil
             )
         }
         let savedGroups = groups.map {
@@ -2374,6 +2613,7 @@ final class CanvasView: NSView {
         let project = CutboardProjectFile(
             frameRateTitle: ProjectSettings.shared.frameRate.title,
             hideClipNames: ProjectSettings.shared.hideClipNames,
+            showSubtitles: ProjectSettings.shared.showSubtitles,
             camera: CutboardProjectFile.Camera(
                 scale: Double(scale),
                 offsetX: Double(offset.x),
@@ -2382,13 +2622,165 @@ final class CanvasView: NSView {
             items: savedItems,
             groups: savedGroups
         )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let data = try encoder.encode(project)
+        let dir = url.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try data.write(to: url, options: .atomic)
+        currentProjectURL = url
+        window?.title = url.deletingPathExtension().lastPathComponent
+        window?.representedURL = url
+        window?.isDocumentEdited = false
+        return data.count
+    }
+
+    func loadProjectHeadless(from url: URL) async throws -> [String: Any] {
+        guard activeTransaction == nil else {
+            throw MCPError(message: "Cannot open a project while a transaction is active. Commit or roll back the transaction first.")
+        }
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            throw MCPError(message: "Project file not found: \(url.path)")
+        }
+        let data = try Data(contentsOf: url)
+        let project = try JSONDecoder().decode(CutboardProjectFile.self, from: data)
+
+        resetCanvasForProjectLoad()
+
+        if let fr = FrameRate.all.first(where: { $0.title == project.frameRateTitle }) {
+            ProjectSettings.shared.frameRate = fr
+        }
+        ProjectSettings.shared.hideClipNames = project.hideClipNames
+        if let showSubs = project.showSubtitles {
+            ProjectSettings.shared.showSubtitles = showSubs
+        }
+
+        var missingFiles: [String] = []
+        var missingSeen: Set<String> = []
+        var readyCount = 0
+        var legacyTimelineBlocks: [CanvasItem] = []
+
+        for s in project.items {
+            let savedRect = s.frame.cgRect
+            switch s.kind {
+            case "timeline":
+                let block = CanvasItem(id: s.id, timelineAt: savedRect.origin)
+                block.frame = savedRect
+                block.title = s.title ?? "Timeline"
+                if let baseY = s.timelineBaseY {
+                    block.timelineBaseY = CGFloat(baseY)
+                } else {
+                    block.timelineBaseY = savedRect.minY
+                    legacyTimelineBlocks.append(block)
+                }
+                block.trackEnvelopeTop = min(block.timelineBaseY, savedRect.minY)
+                block.trackEnvelopeBottom = max(block.timelineBaseY + Timeline.defaultClipHeight * 1.5, savedRect.maxY)
+                registry[block.id] = block
+                items.append(block)
+                noAnimation { worldLayer.addSublayer(block.layer) }
+
+            case "video", "audio":
+                let mediaPath = s.urlPath ?? ""
+                let mediaURL = URL(fileURLWithPath: mediaPath)
+                let exists = !mediaPath.isEmpty && FileManager.default.fileExists(atPath: mediaPath)
+                if !exists, !mediaPath.isEmpty, missingSeen.insert(mediaPath).inserted {
+                    missingFiles.append(mediaPath)
+                }
+                let item = s.kind == "audio"
+                    ? CanvasItem(id: s.id, audioFileAt: mediaURL, origin: savedRect.origin)
+                    : CanvasItem(id: s.id, url: mediaURL, origin: savedRect.origin)
+                registry[item.id] = item
+                items.append(item)
+                noAnimation { worldLayer.addSublayer(item.layer) }
+
+                await item.load(skipPoster: true)
+                if item.state == .ready {
+                    readyCount += 1
+                    if let sa = s.audio {
+                        let aURL = URL(fileURLWithPath: sa.urlPath)
+                        let asset: AVURLAsset
+                        if aURL.standardizedFileURL == mediaURL.standardizedFileURL {
+                            asset = item.asset
+                        } else {
+                            asset = AVURLAsset(url: aURL, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+                        }
+                        item.audio = LinkedAudio(
+                            asset: asset,
+                            url: aURL,
+                            zero: sa.zero,
+                            rangeStart: sa.rangeStart,
+                            rangeEnd: sa.rangeEnd
+                        )
+                    } else {
+                        item.audio = nil
+                    }
+                    item.restore(sourceStart: s.sourceStart, duration: s.duration, frame: savedRect)
+                    item.subtitles = s.subtitles ?? []
+                } else {
+                    item.frame = savedRect
+                    item.subtitles = s.subtitles ?? []
+                }
+
+            default:
+                continue
+            }
+        }
+
+        // For legacy v1 timeline blocks without timelineBaseY, infer from primary seed clip.
+        for block in legacyTimelineBlocks {
+            let f = block.frame
+            let seeds = items.filter {
+                !$0.isTimeline && $0.state == .ready
+                    && abs($0.frame.minX - f.maxX) < 0.5
+                    && $0.frame.minY < f.maxY && $0.frame.maxY > f.minY
+            }
+            let videoSeeds = seeds.filter { $0.kind == .video }
+            if let primary = (videoSeeds.isEmpty ? seeds : videoSeeds).min(by: { $0.frame.minY < $1.frame.minY }) {
+                block.timelineBaseY = primary.frame.minY
+            } else {
+                block.timelineBaseY = block.frame.minY
+            }
+            block.trackEnvelopeTop = min(block.timelineBaseY, block.frame.minY)
+            block.trackEnvelopeBottom = max(block.timelineBaseY + Timeline.defaultClipHeight * 1.5, block.frame.maxY)
+        }
+
+        groups = project.groups.compactMap { g in
+            let validMembers = Set(g.members.filter { registry[$0] != nil })
+            guard !validMembers.isEmpty else { return nil }
+            return CanvasGroup(id: g.id, name: g.name, members: validMembers, colorIndex: g.colorIndex)
+        }
+        var maxGroupNum = groups.count
+        for g in groups {
+            if g.name.hasPrefix("Group "), let n = Int(g.name.dropFirst("Group ".count)) {
+                maxGroupNum = max(maxGroupNum, n)
+            }
+        }
+        groupCounter = maxGroupNum
+
+        scale = min(max(CGFloat(project.camera.scale), minScale), maxScale)
+        offset = CGPoint(x: project.camera.offsetX, y: project.camera.offsetY)
+        didInitialCenter = true
+
+        currentProjectURL = url
+        window?.title = url.deletingPathExtension().lastPathComponent
+        window?.representedURL = url
+        window?.isDocumentEdited = false
+        window?.undoManager?.removeAllActions()
+
+        applyCamera()
+        return [
+            "path": url.path,
+            "item_count": items.count,
+            "loaded_media_count": readyCount,
+            "missing_files": missingFiles,
+            "group_count": groups.count,
+            "frame_rate": ProjectSettings.shared.frameRate.title,
+        ]
+    }
+
+    private func writeProject(to url: URL) {
         do {
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            let data = try encoder.encode(project)
-            try data.write(to: url, options: .atomic)
-            currentProjectURL = url
-            window?.title = url.deletingPathExtension().lastPathComponent
+            _ = try saveProjectHeadless(to: url)
         } catch {
             if let window {
                 let alert = NSAlert()
@@ -2485,14 +2877,14 @@ final class CanvasView: NSView {
         noAnimation { updateOverlay() }
     }
 
-    private func itemDidLoad(_ item: CanvasItem) {
+    func itemDidLoad(_ item: CanvasItem) {
         guard items.contains(where: { $0 === item }) else { return }
         noAnimation { updateOverlay() }
         updateFilmstrips()
         updateHover()
     }
 
-    private func item(with id: UUID) -> CanvasItem? {
+    func item(with id: UUID) -> CanvasItem? {
         items.first { $0.id == id }
     }
 
@@ -2687,13 +3079,13 @@ final class CanvasView: NSView {
     }
 
     /// Video or audio file (mp3, wav, m4a, aiff…) that can be placed on the canvas.
-    private func isVideo(_ url: URL) -> Bool {
+    func isVideo(_ url: URL) -> Bool {
         guard let type = contentType(url) else { return false }
         return type.conforms(to: .movie) || type.conforms(to: .audio)
     }
 
     /// Audio-only file — becomes an audio clip.
-    private func isAudioFile(_ url: URL) -> Bool {
+    func isAudioFile(_ url: URL) -> Bool {
         guard let type = contentType(url) else { return false }
         return type.conforms(to: .audio) && !type.conforms(to: .movie)
     }
@@ -2751,7 +3143,7 @@ final class CanvasView: NSView {
 
     // MARK: - Helpers
 
-    private func noAnimation(_ body: () -> Void) {
+    func noAnimation(_ body: () -> Void) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         body()
@@ -2802,714 +3194,5 @@ extension CanvasView: NSMenuItemValidation {
             return true
         default: return true
         }
-    }
-}
-
-// MARK: - MCP API
-
-extension CanvasView {
-    func handleMCPTool(name: String, args: [String: Any]) async -> Result<[String: Any], MCPError> {
-        switch name {
-        case "get_state":
-            return .success(mcpState())
-
-        case "import_media":
-            guard let rawPaths = args["paths"] as? [String], !rawPaths.isEmpty else {
-                return .failure(.init(message: "Parameter 'paths' must be a non-empty array of file paths."))
-            }
-            var urls: [URL] = []
-            for p in rawPaths {
-                let u = URL(fileURLWithPath: p)
-                guard FileManager.default.fileExists(atPath: u.path) else {
-                    return .failure(.init(message: "File not found: \(p)"))
-                }
-                guard isVideo(u) else {
-                    return .failure(.init(message: "Unsupported file format: \(p)"))
-                }
-                urls.append(u)
-            }
-
-            let h = Timeline.defaultClipHeight * 1.5
-            let gap = Timeline.secondWidth * 5
-            let total = CGFloat(urls.count) * h + CGFloat(urls.count - 1) * gap
-
-            var x: CGFloat
-            var y0: CGFloat
-
-            if let tlID = args["timeline_id"] as? String {
-                guard let uuid = UUID(uuidString: tlID),
-                      let block = item(with: uuid), block.isTimeline else {
-                    return .failure(.init(message: "Timeline block not found: \(tlID)"))
-                }
-                x = block.frame.maxX
-                y0 = block.frame.minY
-            } else if let afterID = args["after_item_id"] as? String {
-                guard let uuid = UUID(uuidString: afterID),
-                      let prev = item(with: uuid) else {
-                    return .failure(.init(message: "Clip not found: \(afterID)"))
-                }
-                x = prev.frame.maxX
-                y0 = prev.frame.minY
-            } else {
-                let anchorX = (args["x"] as? Double).map { CGFloat($0) } ?? toWorld(viewCenter).x
-                let anchorY = (args["y"] as? Double).map { CGFloat($0) } ?? toWorld(viewCenter).y
-                x = Timeline.snap(anchorX)
-                y0 = Timeline.snap(anchorY - total / 2)
-            }
-
-            recordUndo(snapshot(), name: urls.count == 1 ? "Add Clip" : "Add Clips")
-            var created: [CanvasItem] = []
-            var newIDs: Set<UUID> = []
-            for (i, url) in urls.enumerated() {
-                let origin = CGPoint(x: x, y: y0 + CGFloat(i) * (h + gap))
-                let item = isAudioFile(url) ? CanvasItem(audioFileAt: url, origin: origin) : CanvasItem(url: url, origin: origin)
-                registry[item.id] = item
-                items.append(item)
-                created.append(item)
-                newIDs.insert(item.id)
-                noAnimation { worldLayer.addSublayer(item.layer) }
-            }
-            for item in created {
-                await item.load()
-                itemDidLoad(item)
-            }
-            selection = newIDs
-            noAnimation { updateOverlay() }
-            updateFilmstrips()
-            updateHover()
-            return .success(["items": created.map { mcpItem($0) }])
-
-        case "import_fcpxml":
-            guard let path = args["path"] as? String, !path.isEmpty else {
-                return .failure(.init(message: "Parameter 'path' is required."))
-            }
-            let url = URL(fileURLWithPath: path)
-            guard FileManager.default.fileExists(atPath: url.path) else {
-                return .failure(.init(message: "File not found: \(path)"))
-            }
-            let anchor: CGPoint?
-            if let x = args["x"] as? Double {
-                anchor = CGPoint(x: x, y: (args["y"] as? Double) ?? Double(toWorld(viewCenter).y))
-            } else {
-                anchor = nil
-            }
-            let applyFR = args["apply_frame_rate"] as? Bool ?? true
-            return await importFCPXML(url, at: anchor, applyFrameRate: applyFR)
-
-        case "add_timeline":
-            let size = CanvasItem.timelineSize
-            let center = toWorld(viewCenter)
-            let cx = (args["x"] as? Double).map { CGFloat($0) } ?? center.x
-            let cy = (args["y"] as? Double).map { CGFloat($0) } ?? center.y
-            recordUndo(snapshot(), name: "Add Timeline")
-            let block = CanvasItem(timelineAt: Timeline.snap(CGPoint(x: cx - size.width / 2, y: cy - size.height / 2)))
-            if let title = args["title"] as? String, !title.trimmingCharacters(in: .whitespaces).isEmpty {
-                block.title = title
-            }
-            registry[block.id] = block
-            items.append(block)
-            noAnimation { worldLayer.addSublayer(block.layer) }
-            selection = [block.id]
-            noAnimation { updateOverlay() }
-            return .success(["timeline": mcpItem(block)])
-
-        case "rename_timeline":
-            guard let idStr = args["id"] as? String, let uuid = UUID(uuidString: idStr),
-                  let block = item(with: uuid), block.isTimeline else {
-                return .failure(.init(message: "Timeline block not found."))
-            }
-            guard let title = args["title"] as? String else {
-                return .failure(.init(message: "Parameter 'title' is required."))
-            }
-            recordUndo(snapshot(), name: "Rename Timeline")
-            block.title = title
-            noAnimation { updateOverlay() }
-            return .success(["timeline": mcpItem(block)])
-
-        case "move_items":
-            guard let rawIDs = args["ids"] as? [String], !rawIDs.isEmpty else {
-                return .failure(.init(message: "Parameter 'ids' must be a non-empty array of UUIDs."))
-            }
-            let targets = rawIDs.compactMap { UUID(uuidString: $0) }.compactMap { item(with: $0) }
-            guard !targets.isEmpty else {
-                return .failure(.init(message: "No objects found for the specified IDs."))
-            }
-            let snapToGrid = args["snap_to_grid"] as? Bool ?? false
-            recordUndo(snapshot(), name: "Move")
-
-            if let absX = args["x"] as? Double {
-                let first = targets[0]
-                let targetX = CGFloat(absX)
-                let targetY = (args["y"] as? Double).map { CGFloat($0) } ?? first.frame.minY
-                let newFirst = snapToGrid ? Timeline.snap(CGPoint(x: targetX, y: targetY)) : CGPoint(x: targetX, y: targetY)
-                let dx = newFirst.x - first.frame.minX
-                let dy = newFirst.y - first.frame.minY
-                for t in targets {
-                    t.frame.origin = CGPoint(x: t.frame.minX + dx, y: t.frame.minY + dy)
-                }
-            } else {
-                let dx = CGFloat(args["dx"] as? Double ?? 0)
-                let dy = CGFloat(args["dy"] as? Double ?? 0)
-                for t in targets {
-                    let next = CGPoint(x: t.frame.minX + dx, y: t.frame.minY + dy)
-                    t.frame.origin = snapToGrid ? Timeline.snap(next) : next
-                }
-            }
-            noAnimation { updateOverlay() }
-            updateFilmstrips()
-            updateHover()
-            return .success(["items": targets.map { mcpItem($0) }])
-
-        case "split_clip":
-            guard let idStr = args["id"] as? String, let uuid = UUID(uuidString: idStr),
-                  let clip = item(with: uuid), clip.state == .ready else {
-                return .failure(.init(message: "Clip not found or not ready."))
-            }
-            guard let atSec = args["at_seconds"] as? Double else {
-                return .failure(.init(message: "Parameter 'at_seconds' is required."))
-            }
-            let rate = ProjectSettings.shared.frameRate
-            let t = rate.quantize(atSec)
-            let oneFrame = 1 / rate.fps
-            guard t >= oneFrame - 1e-6, clip.duration - t >= oneFrame - 1e-6 else {
-                return .failure(.init(message: "Split point must be at least 1 frame from the clip edges (duration: \(clip.duration)s)."))
-            }
-            stopPlayback()
-            miniPlayer.detach(itemID: clip.id)
-            let undoState = snapshot()
-            guard let right = clip.split(at: t),
-                  let idx = items.firstIndex(where: { $0 === clip }) else {
-                return .failure(.init(message: "Failed to split clip."))
-            }
-            items.insert(right, at: idx + 1)
-            registry[right.id] = right
-            recordUndo(undoState, name: "Split")
-            for i in groups.indices where groups[i].members.contains(clip.id) { groups[i].members.insert(right.id) }
-            noAnimation { worldLayer.insertSublayer(right.layer, above: clip.layer) }
-            selection = [right.id]
-            playhead = (right.id, 0)
-            noAnimation { updateOverlay() }
-            updateFilmstrips()
-            updateHover()
-            return .success(["left": mcpItem(clip), "right": mcpItem(right)])
-
-        case "trim_clip":
-            guard let idStr = args["id"] as? String, let uuid = UUID(uuidString: idStr),
-                  let clip = item(with: uuid), clip.state == .ready else {
-                return .failure(.init(message: "Clip not found or not ready."))
-            }
-            let minDur = 1 / ProjectSettings.shared.frameRate.fps
-            var newStart = args["source_start"] as? Double ?? clip.sourceStart
-            newStart = max(0, min(newStart, max(0, clip.fileDuration - minDur)))
-            var newDur = args["duration"] as? Double ?? clip.duration
-            newDur = max(minDur, min(newDur, max(minDur, clip.fileDuration - newStart)))
-            let newMinX = (args["x"] as? Double).map { CGFloat($0) } ?? clip.frame.minX
-
-            recordUndo(snapshot(), name: "Trim")
-            stopPlayback()
-            miniPlayer.detach(itemID: clip.id)
-            clip.trim(sourceStart: newStart, duration: newDur, minX: newMinX)
-            noAnimation { updateOverlay() }
-            updateFilmstrips()
-            updateHover()
-            return .success(["item": mcpItem(clip)])
-
-        case "delete_items":
-            guard let rawIDs = args["ids"] as? [String], !rawIDs.isEmpty else {
-                return .failure(.init(message: "Parameter 'ids' must be a non-empty array of UUIDs."))
-            }
-            let ids = Set(rawIDs.compactMap { UUID(uuidString: $0) })
-            let existing = items.filter { ids.contains($0.id) }
-            guard !existing.isEmpty else {
-                return .failure(.init(message: "Objects not found."))
-            }
-            selection = Set(existing.map(\.id))
-            delete(nil)
-            return .success(["deleted_ids": existing.map { $0.id.uuidString }])
-
-        case "select_items":
-            guard let rawIDs = args["ids"] as? [String] else {
-                return .failure(.init(message: "Parameter 'ids' must be an array of UUIDs."))
-            }
-            let valid = Set(rawIDs.compactMap { UUID(uuidString: $0) }.filter { id in items.contains { $0.id == id } })
-            selection = valid
-            noAnimation { updateOverlay() }
-            return .success(["selection": valid.map { $0.uuidString }.sorted()])
-
-        case "detach_audio":
-            guard let idStr = args["id"] as? String, let uuid = UUID(uuidString: idStr),
-                  let video = item(with: uuid), video.kind == .video else {
-                return .failure(.init(message: "Video clip not found."))
-            }
-            guard video.audibleRange != nil else {
-                return .failure(.init(message: "Video clip has no audio track."))
-            }
-            selection = [video.id]
-            detachAudio(nil)
-            let createdAudio = selection.compactMap { item(with: $0) }.first
-            return .success([
-                "video": mcpItem(video),
-                "audio": createdAudio.map { mcpItem($0) } ?? NSNull(),
-            ])
-
-        case "merge_audio":
-            guard let vidStr = args["video_id"] as? String, let vidUUID = UUID(uuidString: vidStr),
-                  let audStr = args["audio_id"] as? String, let audUUID = UUID(uuidString: audStr),
-                  let video = item(with: vidUUID), video.kind == .video, video.state == .ready,
-                  let audio = item(with: audUUID), audio.kind == .audio, audio.state == .ready else {
-                return .failure(.init(message: "Provide valid video_id and audio_id."))
-            }
-            guard video.audibleRange == nil else {
-                return .failure(.init(message: "Video clip already has audio."))
-            }
-            selection = [video.id, audio.id]
-            mergeAudio(nil)
-            return .success(["video": mcpItem(video)])
-
-        case "group_items":
-            guard let rawIDs = args["ids"] as? [String], !rawIDs.isEmpty else {
-                return .failure(.init(message: "Parameter 'ids' must be a non-empty array of UUIDs."))
-            }
-            let valid = Set(rawIDs.compactMap { UUID(uuidString: $0) }.filter { item(with: $0)?.isTimeline == false })
-            guard !valid.isEmpty else {
-                return .failure(.init(message: "No eligible clips to group."))
-            }
-            selection = valid
-            groupSelection(nil)
-            if let customName = args["name"] as? String, !customName.isEmpty, let idx = groups.indices.last {
-                groups[idx].name = customName
-                noAnimation { updateOverlay() }
-            }
-            let group = groups.last.map { ["id": $0.id.uuidString, "name": $0.name, "members": $0.members.map(\.uuidString).sorted()] }
-            return .success(["group": group ?? NSNull()])
-
-        case "ungroup_items":
-            guard let rawIDs = args["ids"] as? [String], !rawIDs.isEmpty else {
-                return .failure(.init(message: "Parameter 'ids' must be a non-empty array of UUIDs."))
-            }
-            let ids = Set(rawIDs.compactMap { UUID(uuidString: $0) })
-            let undoState = snapshot()
-            let before = groups.count
-            groups.removeAll { ids.contains($0.id) || !$0.members.isDisjoint(with: ids) }
-            let removed = before - groups.count
-            if removed > 0 { recordUndo(undoState, name: "Ungroup") }
-            dropStaleEditing()
-            noAnimation { updateOverlay() }
-            return .success(["ungrouped_count": removed])
-
-        case "set_project_settings":
-            if let frTitle = args["frame_rate"] as? String {
-                guard let fr = FrameRate.all.first(where: { $0.title == frTitle }) else {
-                    return .failure(.init(message: "Unknown frame rate: \(frTitle)"))
-                }
-                ProjectSettings.shared.frameRate = fr
-            }
-            if let hide = args["hide_clip_names"] as? Bool {
-                ProjectSettings.shared.hideClipNames = hide
-            }
-            if let showSubs = args["show_subtitles"] as? Bool {
-                ProjectSettings.shared.showSubtitles = showSubs
-            }
-            return .success([
-                "frame_rate": ProjectSettings.shared.frameRate.title,
-                "fps": ProjectSettings.shared.frameRate.fps,
-                "hide_clip_names": ProjectSettings.shared.hideClipNames,
-                "show_subtitles": ProjectSettings.shared.showSubtitles,
-            ])
-
-        case "export_timeline":
-            guard let outPath = args["output_path"] as? String, !outPath.isEmpty else {
-                return .failure(.init(message: "Parameter 'output_path' is required."))
-            }
-            let block: CanvasItem?
-            if let tlID = args["timeline_id"] as? String, let uuid = UUID(uuidString: tlID) {
-                block = item(with: uuid).flatMap { $0.isTimeline ? $0 : nil }
-            } else {
-                block = targetBlock(nil)
-            }
-            guard let timeline = block else {
-                return .failure(.init(message: "Timeline block not found."))
-            }
-            let x0 = timeline.frame.maxX
-            let sw = Timeline.secondWidth
-            let clips = attachedClips(to: timeline).filter { $0.frame.maxX > x0 + 0.01 }
-            guard !clips.isEmpty else {
-                return .failure(.init(message: "No video attached to Timeline block '\(timeline.name)'."))
-            }
-            stopPlayback()
-            let layers = clips.map {
-                SequenceBuilder.Layer(item: $0, start: Double(($0.frame.minX - x0) / sw), order: $0.frame.minY)
-            }
-            let outURL = URL(fileURLWithPath: outPath)
-            let result = await TimelineExporter.exportHeadless(
-                layers: layers, fps: ProjectSettings.shared.frameRate.fps, to: outURL
-            )
-            switch result {
-            case .success(let duration):
-                return .success([
-                    "output_path": outURL.path,
-                    "timeline_id": timeline.id.uuidString,
-                    "timeline_name": timeline.name,
-                    "duration_seconds": duration,
-                    "clip_count": clips.count,
-                ])
-            case .failure(let err):
-                return .failure(err)
-            }
-
-        case "undo":
-            guard let um = window?.undoManager, um.canUndo, isIdle else {
-                return .failure(.init(message: "Nothing to undo."))
-            }
-            let actionName = um.undoActionName
-            um.undo()
-            return .success(["undone": actionName])
-
-        case "redo":
-            guard let um = window?.undoManager, um.canRedo, isIdle else {
-                return .failure(.init(message: "Nothing to redo."))
-            }
-            let actionName = um.redoActionName
-            um.redo()
-            return .success(["redone": actionName])
-
-        case "list_whisper_models":
-            let mgr = WhisperModelManager.shared
-            let models: [[String: Any]] = WhisperModelSpec.all.map { spec in
-                [
-                    "id": spec.id,
-                    "title": spec.title,
-                    "size": spec.sizeLabel,
-                    "note": spec.note,
-                    "downloaded": mgr.isDownloaded(spec.id),
-                    "selected": mgr.selectedModelID == spec.id,
-                ]
-            }
-            return .success([
-                "selected_model_id": mgr.selectedModelID,
-                "selected_language": mgr.selectedLanguageCode,
-                "downloading_model_id": mgr.downloadingModelID ?? NSNull(),
-                "download_progress": mgr.downloadProgress,
-                "models_dir": mgr.modelsBaseURL.path,
-                "models": models,
-            ])
-
-        case "download_whisper_model":
-            let mgr = WhisperModelManager.shared
-            let targetID = (args["model_id"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? mgr.selectedModelID
-            let shouldSelect = args["select"] as? Bool ?? true
-            do {
-                let folder = try await mgr.download(modelID: targetID)
-                if shouldSelect, WhisperModelSpec.all.contains(where: { $0.id == targetID }) {
-                    mgr.selectedModelID = targetID
-                }
-                return .success([
-                    "model_id": targetID,
-                    "folder": folder.path,
-                    "selected": mgr.selectedModelID == targetID,
-                ])
-            } catch let err as MCPError {
-                return .failure(err)
-            } catch {
-                return .failure(.init(message: "Failed to download model: \(error.localizedDescription)"))
-            }
-
-        case "transcribe_clip":
-            let url: URL
-            var targetClip: CanvasItem? = nil
-            var startSec: Double? = nil
-            var durSec: Double? = nil
-            if let idStr = args["id"] as? String, !idStr.isEmpty {
-                guard let uuid = UUID(uuidString: idStr),
-                      let clip = item(with: uuid), !clip.isTimeline else {
-                    return .failure(.init(message: "Clip not found: \(idStr)"))
-                }
-                targetClip = clip
-                url = clip.url
-                if clip.state == .ready, clip.duration > 0 {
-                    startSec = clip.sourceStart
-                    durSec = clip.duration
-                }
-            } else if let path = args["path"] as? String, !path.isEmpty {
-                url = URL(fileURLWithPath: path)
-            } else {
-                return .failure(.init(message: "Provide a clip 'id' or a file 'path'."))
-            }
-            guard FileManager.default.fileExists(atPath: url.path) else {
-                return .failure(.init(message: "File not found: \(url.path)"))
-            }
-            let language = args["language"] as? String
-            let modelID = args["model_id"] as? String
-            let autoDownload = args["auto_download"] as? Bool ?? false
-            do {
-                let out = try await WhisperModelManager.shared.transcribe(
-                    url: url,
-                    start: startSec,
-                    duration: durSec,
-                    language: language,
-                    modelID: modelID,
-                    autoDownload: autoDownload
-                )
-                applySubtitles(out.segments, to: targetClip, matchingURL: targetClip == nil ? url : nil)
-                return .success([
-                    "model": out.model,
-                    "language": out.language,
-                    "text": out.text,
-                    "subtitles_applied": true,
-                    "segments": out.segments.map { ["start": $0.start, "end": $0.end, "text": $0.text] },
-                ])
-            } catch let err as MCPError {
-                return .failure(err)
-            } catch {
-                return .failure(.init(message: "Transcription failed: \(error.localizedDescription)"))
-            }
-
-        case "render_contact_sheet":
-            let url: URL
-            var startSec: Double = 0
-            var durSec: Double? = nil
-            if let idStr = args["id"] as? String, !idStr.isEmpty {
-                guard let uuid = UUID(uuidString: idStr),
-                      let clip = item(with: uuid), !clip.isTimeline, clip.kind == .video else {
-                    return .failure(.init(message: "Video clip not found: \(idStr)"))
-                }
-                url = clip.url
-                if clip.state == .ready, clip.duration > 0 {
-                    startSec = clip.sourceStart
-                    durSec = clip.duration
-                }
-            } else if let path = args["path"] as? String, !path.isEmpty {
-                url = URL(fileURLWithPath: path)
-            } else {
-                return .failure(.init(message: "Provide a video clip 'id' or a video file 'path'."))
-            }
-            guard FileManager.default.fileExists(atPath: url.path) else {
-                return .failure(.init(message: "File not found: \(url.path)"))
-            }
-            let frameCount = (args["frame_count"] as? Int) ?? (args["frame_count"] as? Double).map(Int.init) ?? 6
-            let tileWidth = (args["tile_width"] as? Int) ?? (args["tile_width"] as? Double).map(Int.init) ?? 320
-            let columns = (args["columns"] as? Int) ?? (args["columns"] as? Double).map(Int.init) ?? 3
-            let outputPath = args["output_path"] as? String
-            do {
-                let out = try await ContactSheetRenderer.render(
-                    url: url,
-                    start: startSec,
-                    duration: durSec,
-                    frameCount: frameCount,
-                    tileWidth: tileWidth,
-                    columns: columns,
-                    outputPath: outputPath
-                )
-                return .success([
-                    "output_path": out.outputPath,
-                    "width": out.width,
-                    "height": out.height,
-                    "frame_count": out.frameCount,
-                    "timestamps": out.timestamps,
-                ])
-            } catch let err as MCPError {
-                return .failure(err)
-            } catch {
-                return .failure(.init(message: "Failed to render contact sheet: \(error.localizedDescription)"))
-            }
-
-        case "zoom_to_fit":
-            zoomToFit(nil)
-            return .success(["scale": Double(scale), "offset": ["x": Double(offset.x), "y": Double(offset.y)]])
-
-        default:
-            return .failure(.init(message: "Unknown tool: \(name)"))
-        }
-    }
-
-    private func mcpItem(_ item: CanvasItem) -> [String: Any] {
-        let kind: String
-        if item.isTimeline { kind = "timeline" }
-        else if item.isAudio { kind = "audio" }
-        else { kind = "video" }
-
-        let state: String
-        switch item.state {
-        case .loading: state = "loading"
-        case .ready: state = "ready"
-        case .failed: state = "failed"
-        case .block: state = "block"
-        }
-
-        var dict: [String: Any] = [
-            "id": item.id.uuidString,
-            "kind": kind,
-            "name": item.name,
-            "state": state,
-            "frame": [
-                "x": Double(item.frame.minX),
-                "y": Double(item.frame.minY),
-                "width": Double(item.frame.width),
-                "height": Double(item.frame.height),
-                "max_x": Double(item.frame.maxX),
-                "max_y": Double(item.frame.maxY),
-            ],
-        ]
-        if !item.isTimeline {
-            dict["url"] = item.url.path
-            dict["source_start_seconds"] = item.sourceStart
-            dict["duration_seconds"] = item.duration
-            dict["file_duration_seconds"] = item.fileDuration
-            dict["aspect"] = Double(item.aspect)
-            dict["has_audio"] = item.audibleRange != nil
-            dict["subtitles_count"] = item.subtitles.count
-        } else {
-            let x0 = item.frame.maxX
-            let attached = attachedClips(to: item).filter { $0.frame.maxX > x0 + 0.01 }
-            let total = attached.map { Double(($0.frame.maxX - x0) / Timeline.secondWidth) }.max() ?? 0
-            dict["attached_clip_ids"] = attached.map { $0.id.uuidString }
-            dict["total_duration_seconds"] = total
-        }
-        return dict
-    }
-
-    private func mcpState() -> [String: Any] {
-        let settings = ProjectSettings.shared
-        var dict: [String: Any] = [
-            "settings": [
-                "frame_rate": settings.frameRate.title,
-                "fps": settings.frameRate.fps,
-                "hide_clip_names": settings.hideClipNames,
-                "show_subtitles": settings.showSubtitles,
-                "second_width_world_units": Double(Timeline.secondWidth),
-            ],
-            "camera": [
-                "scale": Double(scale),
-                "offset_x": Double(offset.x),
-                "offset_y": Double(offset.y),
-            ],
-            "items": items.map { mcpItem($0) },
-            "groups": groups.map {
-                [
-                    "id": $0.id.uuidString,
-                    "name": $0.name,
-                    "color_index": $0.colorIndex,
-                    "members": $0.members.map(\.uuidString).sorted(),
-                ]
-            },
-            "selection": selection.map(\.uuidString).sorted(),
-            "can_undo": window?.undoManager?.canUndo ?? false,
-            "can_redo": window?.undoManager?.canRedo ?? false,
-        ]
-        if let ph = playhead {
-            dict["playhead"] = ["item_id": ph.itemID.uuidString, "time_seconds": ph.time]
-        }
-        return dict
-    }
-
-    // MARK: - FCPXML Import (DaVinci Resolve / Final Cut Pro)
-
-    private func importFCPXMLInteractive(_ url: URL, at anchor: CGPoint) {
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            let result = await self.importFCPXML(url, at: anchor, applyFrameRate: true)
-            switch result {
-            case .success(let info):
-                let missing = (info["missing_files"] as? [String]) ?? []
-                if !missing.isEmpty, let window = self.window {
-                    let alert = NSAlert()
-                    alert.alertStyle = .informational
-                    alert.messageText = "FCPXML Imported with Missing Files"
-                    let imported = info["imported_count"] as? Int ?? 0
-                    let preview = missing.prefix(6).joined(separator: "\n")
-                    let tail = missing.count > 6 ? "\n…and \(missing.count - 6) more" : ""
-                    alert.informativeText = "Loaded clips: \(imported). Missing on disk: \(missing.count).\n\n\(preview)\(tail)"
-                    alert.beginSheetModal(for: window, completionHandler: nil)
-                }
-            case .failure(let err):
-                if let window = self.window {
-                    let alert = NSAlert()
-                    alert.alertStyle = .warning
-                    alert.messageText = "Failed to Import FCPXML"
-                    alert.informativeText = err.message
-                    alert.beginSheetModal(for: window, completionHandler: nil)
-                }
-            }
-        }
-    }
-
-    func importFCPXML(_ url: URL, at anchor: CGPoint?, applyFrameRate: Bool = true) async -> Result<[String: Any], MCPError> {
-        let project: FCPXMLProject
-        do {
-            project = try FCPXMLImporter.parse(url: url)
-        } catch {
-            return .failure(.init(message: "Failed to parse FCPXML: \(error.localizedDescription)"))
-        }
-
-        if applyFrameRate, let rate = project.frameRate {
-            ProjectSettings.shared.frameRate = rate
-        }
-
-        let size = CanvasItem.timelineSize
-        let center = anchor ?? toWorld(viewCenter)
-        recordUndo(snapshot(), name: "Import FCPXML")
-
-        let blockOrigin = Timeline.snap(CGPoint(x: center.x - size.width / 2, y: center.y - size.height / 2))
-        let block = CanvasItem(timelineAt: blockOrigin)
-        block.title = project.name
-        registry[block.id] = block
-        items.append(block)
-        noAnimation { worldLayer.addSublayer(block.layer) }
-
-        let x0 = block.frame.maxX
-        let trackSpacing = Timeline.defaultClipHeight * 1.5 + Timeline.secondWidth * 5
-        var created: [CanvasItem] = []
-        var missingFiles: [String] = []
-        var missingSeen: Set<String> = []
-        var newIDs: Set<UUID> = [block.id]
-
-        var pendingLoad: [(item: CanvasItem, clip: FCPXMLClip, clipX: CGFloat)] = []
-        for clip in project.clips {
-            let path = clip.url.path
-            guard FileManager.default.fileExists(atPath: path) else {
-                if missingSeen.insert(path).inserted { missingFiles.append(path) }
-                continue
-            }
-
-            let clipX = x0 + Timeline.width(forSeconds: clip.offset)
-            let clipY = block.frame.minY - CGFloat(clip.lane) * trackSpacing
-            let origin = CGPoint(x: clipX, y: clipY)
-            let item = clip.isAudioOnly
-                ? CanvasItem(audioFileAt: clip.url, origin: origin)
-                : CanvasItem(url: clip.url, origin: origin)
-            registry[item.id] = item
-            items.append(item)
-            created.append(item)
-            newIDs.insert(item.id)
-            noAnimation { worldLayer.addSublayer(item.layer) }
-            pendingLoad.append((item, clip, clipX))
-        }
-
-        // Load metadata only (without synchronously decoding 70+ posters —
-        // visible filmstrip frames will load automatically via updateFilmstrips()).
-        for entry in pendingLoad {
-            await entry.item.load(skipPoster: true)
-            if entry.item.state == .ready {
-                let minDur = 1.0 / ProjectSettings.shared.frameRate.fps
-                let start = max(0, min(entry.clip.sourceStart, max(0, entry.item.fileDuration - minDur)))
-                let dur = max(minDur, min(entry.clip.duration, max(minDur, entry.item.fileDuration - start)))
-                entry.item.trim(sourceStart: start, duration: dur, minX: entry.clipX)
-            }
-        }
-
-        selection = newIDs
-        noAnimation { updateOverlay() }
-        updateFilmstrips()
-        updateHover()
-
-        return .success([
-            "timeline": mcpItem(block),
-            "project_name": project.name,
-            "frame_rate": project.frameRate?.title ?? ProjectSettings.shared.frameRate.title,
-            "total_clips_in_xml": project.clips.count,
-            "imported_count": created.count,
-            "missing_files": missingFiles,
-            "total_duration_seconds": project.totalDuration,
-        ])
     }
 }

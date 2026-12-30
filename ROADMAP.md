@@ -17,15 +17,15 @@ The spatial canvas remains the core foundation — it is Cutboard's biggest adva
 
 ---
 
-## Phase 1 — Reliable Non-Destructive Editing & Geometry Abstraction
+## Phase 1 — Reliable Non-Destructive Editing & Geometry Abstraction ✅
 *Goal: the agent stops doing manual coordinate math, never corrupts raw sources, and assembles timelines in 2–3 calls without broken attachments.*
 
-- **Non-destructive subclips (`create_subclip` / `clone_clip`):** extract a `[start, end]` range from a source clip and place a copy onto a timeline or canvas region while leaving the original clip untouched.
-- **Declarative timeline assembly (`assemble_timeline`):** pass an array of segments `[{source_id/path, start, end, layer, audio_only?}]` — Cutboard aligns clips frame-accurately, accounts for video/audio clip heights, and guarantees attachment to the `Timeline` block.
-- **Semantic placement instead of pixel math:** place clips relative to other clips or timelines (e.g., "on timeline T, layer +1, at 0:12", "after clip X").
-- **Ripple operations (`ripple_delete`, `close_gaps`):** delete a clip or pause while automatically shifting the rest of the chain left.
-- **Transactional Undo (`batch` / `begin_transaction` + `commit_transaction`):** collapse an entire AI editing pass into a single `⌘Z` step ("Undo: AI Assembly") so the human can revert an unsatisfactory pass in one shortcut.
-- **Project persistence via MCP (`save_project`, `open_project`):** let the agent save checkpoints before major structural changes.
+- [x] **Non-destructive subclips (`create_subclip`):** extract a `[start, end]` range (or clone as-is) from a canvas clip (`source_id`) or file (`path`) and place a copy onto a timeline or canvas region while leaving the original clip untouched; supports `mute_audio` and `audio_only`.
+- [x] **Declarative timeline assembly (`assemble_timeline`):** pass an array of segments `[{source_id/path, start, end, layer, at_seconds?, audio_only?, mute_audio?}]` — Cutboard aligns clips frame-accurately, accounts for video/audio clip heights, and guarantees attachment to the `Timeline` block in a single Undo step.
+- [x] **Semantic placement instead of pixel math (`place_clip` + shared placement anchors):** place clips relative to other clips or timelines (`timeline_id` + `layer` + `at_seconds`, `after_item_id`, `before_item_id`, `above_item_id`, `below_item_id`) across `place_clip`, `create_subclip`, `import_media`, and `move_items`.
+- [x] **Ripple operations (`ripple_delete`, `close_gaps`):** delete clips or a timeline time range (auto-splitting straddling clips) while shifting downstream clips left, and collapse empty gaps (per-layer or whole-timeline while preserving multi-layer B-roll sync).
+- [x] **Transactional Undo (`batch`, `begin_transaction`, `commit_transaction`, `rollback_transaction`):** collapse an entire AI editing pass into a single `⌘Z` step with atomic rollback on error and isolated `NSUndoManager` groups across rapid MCP calls.
+- [x] **Project persistence via MCP (`save_project`, `open_project`):** headless `.cutboard` checkpoint save and load preserving exact UUIDs, groups, trims, audio links, and subtitles.
 
 ---
 
