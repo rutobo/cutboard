@@ -26,6 +26,8 @@ enum MainMenu {
         file.addItem(.separator())
         file.addItem(withTitle: "Add Timeline", action: #selector(CanvasView.addTimeline(_:)), keyEquivalent: "t")
         file.addItem(withTitle: "Export Timeline…", action: #selector(CanvasView.exportTimeline(_:)), keyEquivalent: "e")
+        file.addItem(withTitle: "Export FCPXML…", action: #selector(CanvasView.exportFCPXML(_:)), keyEquivalent: "e")
+            .keyEquivalentModifierMask = [.command, .shift]
         file.addItem(.separator())
         file.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         main.addSubmenu(file, title: "File")

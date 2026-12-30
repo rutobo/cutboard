@@ -23,6 +23,7 @@ enum SequenceBuilder {
         /// For export.
         let asset: AVAsset
         let videoComposition: AVVideoComposition?
+        let audioMix: AVAudioMix?
         let total: Double
         let aspect: CGFloat
     }
@@ -36,11 +37,27 @@ enum SequenceBuilder {
         let order: CGFloat
     }
 
+    private struct AudioSegment {
+        let track: AVMutableCompositionTrack
+        let start: Int64
+        let end: Int64
+        let gainDB: Double
+        let fadeIn: Double?
+        let fadeOut: Double?
+    }
+
+    static func linearGain(fromDB db: Double) -> Float {
+        if db <= -60.0 { return 0.0 }
+        let clamped = min(max(db, -60.0), 24.0)
+        return Float(pow(10.0, clamped / 20.0))
+    }
+
     private static let timescale: CMTimeScale = 60000
 
     static func build(_ layers: [Layer], fps: Double) async -> Result? {
         let composition = AVMutableComposition()
         var segments: [Segment] = []
+        var audioSegments: [AudioSegment] = []
 
         // Pack non-overlapping clips into the minimum number of tracks (interval packing):
         // a sequential timeline of 36–75 clips uses 1 video + 1 audio track instead of 72–150,
@@ -112,6 +129,14 @@ enum SequenceBuilder {
                         let end = at.value + range.duration.value
                         audioTracks[picked.index].end = end
                         audioEnd = max(audioEnd, end)
+                        audioSegments.append(AudioSegment(
+                            track: audioTrack,
+                            start: at.value,
+                            end: end,
+                            gainDB: item.audioGainDB,
+                            fadeIn: item.audioFadeInSeconds,
+                            fadeOut: item.audioFadeOutSeconds
+                        ))
                     }
                 }
             }
@@ -121,9 +146,89 @@ enum SequenceBuilder {
         let totalValue = max(videoEnd, audioEnd)
         guard totalValue > 0 else { return nil }
 
+        // Build per-clip audio gain and cut-hygiene micro-fade mix.
+        let defaultCrossfadeFrames = ProjectSettings.shared.audioCrossfadeFrames
+        let autoFadeSec = defaultCrossfadeFrames > 0 ? (Double(defaultCrossfadeFrames) * 0.5 / max(fps, 1.0)) : 0.0
+        let needsAudioMix = audioSegments.contains { seg in
+            abs(seg.gainDB) > 1e-4 || seg.fadeIn != nil || seg.fadeOut != nil || autoFadeSec > 0
+        }
+
+        var audioMix: AVAudioMix? = nil
+        if needsAudioMix {
+            var byTrack: [CMPersistentTrackID: (track: AVMutableCompositionTrack, segs: [AudioSegment])] = [:]
+            for seg in audioSegments {
+                if var entry = byTrack[seg.track.trackID] {
+                    entry.segs.append(seg)
+                    byTrack[seg.track.trackID] = entry
+                } else {
+                    byTrack[seg.track.trackID] = (seg.track, [seg])
+                }
+            }
+
+            var allParams: [AVMutableAudioMixInputParameters] = []
+            for (_, entry) in byTrack.sorted(by: { $0.key < $1.key }) {
+                let params = AVMutableAudioMixInputParameters(track: entry.track)
+                let sortedSegs = entry.segs.sorted { $0.start < $1.start }
+                for seg in sortedSegs {
+                    let segDur = Double(seg.end - seg.start) / Double(timescale)
+                    guard segDur > 1e-5 else { continue }
+                    let g = linearGain(fromDB: seg.gainDB)
+                    let reqIn = max(0, seg.fadeIn ?? autoFadeSec)
+                    let reqOut = max(0, seg.fadeOut ?? autoFadeSec)
+                    let maxHalf = segDur * 0.45
+                    let fadeIn = min(reqIn, maxHalf)
+                    let fadeOut = min(reqOut, maxHalf)
+                    let startCM = CMTime(value: seg.start, timescale: timescale)
+
+                    if g <= 1e-5 {
+                        params.setVolume(0.0, at: startCM)
+                    } else {
+                        var inEndVal = seg.start
+                        if fadeIn > 1e-4 {
+                            let inDur = CMTime(seconds: fadeIn, preferredTimescale: timescale)
+                            if inDur.value >= 1 {
+                                params.setVolumeRamp(
+                                    fromStartVolume: 0.0,
+                                    toEndVolume: g,
+                                    timeRange: CMTimeRange(start: startCM, duration: inDur)
+                                )
+                                inEndVal = seg.start + inDur.value
+                            } else {
+                                params.setVolume(g, at: startCM)
+                            }
+                        } else {
+                            params.setVolume(g, at: startCM)
+                        }
+                        if fadeOut > 1e-4 {
+                            let outDur = CMTime(seconds: fadeOut, preferredTimescale: timescale)
+                            let outStartVal = max(inEndVal, seg.end - outDur.value)
+                            if seg.end > outStartVal {
+                                let outStart = CMTime(value: outStartVal, timescale: timescale)
+                                let actualOutDur = CMTime(value: seg.end - outStartVal, timescale: timescale)
+                                params.setVolumeRamp(
+                                    fromStartVolume: g,
+                                    toEndVolume: 0.0,
+                                    timeRange: CMTimeRange(start: outStart, duration: actualOutDur)
+                                )
+                            }
+                        }
+                    }
+                }
+                allParams.append(params)
+            }
+
+            if !allParams.isEmpty {
+                let mix = AVMutableAudioMix()
+                mix.inputParameters = allParams
+                audioMix = mix
+            }
+        }
+
         // Audio-only sequence (e.g. only audio clips) — no video composition, preview stays black.
         guard let first = segments.first else {
-            return Result(playerItem: AVPlayerItem(asset: composition), asset: composition, videoComposition: nil,
+            let playerItem = AVPlayerItem(asset: composition)
+            playerItem.audioMix = audioMix
+            return Result(playerItem: playerItem, asset: composition, videoComposition: nil, audioMix: audioMix,
                           total: Double(totalValue) / Double(timescale), aspect: 16.0 / 9.0)
         }
 
@@ -172,7 +277,9 @@ enum SequenceBuilder {
 
         let playerItem = AVPlayerItem(asset: composition)
         playerItem.videoComposition = videoComposition
-        return Result(playerItem: playerItem, asset: composition, videoComposition: videoComposition, total: Double(totalValue) / Double(timescale),
+        playerItem.audioMix = audioMix
+        return Result(playerItem: playerItem, asset: composition, videoComposition: videoComposition, audioMix: audioMix,
+                      total: Double(totalValue) / Double(timescale),
                       aspect: renderSize.width / max(renderSize.height, 1))
     }
 }

@@ -66,7 +66,7 @@ final class CanvasView: NSView {
     private var playingOriginX: CGFloat = 0
     private var playbackTask: Task<Void, Never>?
     private var warmSequenceTask: Task<Void, Never>?
-    private struct SequenceClipKey: Equatable {
+    struct SequenceClipKey: Equatable {
         let id: UUID
         let start: Double
         let order: CGFloat
@@ -75,15 +75,19 @@ final class CanvasView: NSView {
         let audioZero: Double?
         let audioStart: Double?
         let audioEnd: Double?
+        let audioGainDB: Double
+        let audioFadeIn: Double?
+        let audioFadeOut: Double?
+        let audioCrossfadeFrames: Int
         let fps: Double
     }
-    private struct CachedSequence {
+    struct CachedSequence {
         let key: [SequenceClipKey]
         let result: SequenceBuilder.Result
     }
     /// Cache of a single current composition so repeated Play/Pause and timeline scrubbing
     /// work instantaneously without rebuilding `AVMutableComposition`.
-    private var cachedSequence: CachedSequence?
+    var cachedSequence: CachedSequence?
     let miniPlayer = MiniPlayer()
 
     // MARK: Interaction
@@ -136,6 +140,9 @@ final class CanvasView: NSView {
         let title: String
         /// Clip audio state (detached, replaced, or original).
         let audio: LinkedAudio?
+        let audioGainDB: Double
+        let audioFadeInSeconds: Double?
+        let audioFadeOutSeconds: Double?
         /// Clip subtitles (timecodes in source-file seconds).
         let subtitles: [TranscriptSegment]
         /// Clip markers (timecodes in source-file seconds).
@@ -241,6 +248,9 @@ final class CanvasView: NSView {
         NotificationCenter.default.addObserver(
             self, selector: #selector(subtitlesVisibilityChanged),
             name: .subtitlesVisibilityDidChange, object: nil)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(audioSettingsChanged),
+            name: .audioSettingsDidChange, object: nil)
 
         miniPlayer.onAttach = { [weak self] item in
             self?.previewPanel?.setAspect(item.aspect)
@@ -273,6 +283,10 @@ final class CanvasView: NSView {
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    @objc private func audioSettingsChanged() {
+        cachedSequence = nil
+    }
 
     private func setupLayers() {
         guard let root = layer else { return }
@@ -1155,6 +1169,10 @@ final class CanvasView: NSView {
                 audioZero: item.audio.map { ($0.zero * 10000).rounded() / 10000 },
                 audioStart: item.audio.map { ($0.rangeStart * 10000).rounded() / 10000 },
                 audioEnd: item.audio.map { ($0.rangeEnd * 10000).rounded() / 10000 },
+                audioGainDB: (item.audioGainDB * 1000).rounded() / 1000,
+                audioFadeIn: item.audioFadeInSeconds.map { ($0 * 10000).rounded() / 10000 },
+                audioFadeOut: item.audioFadeOutSeconds.map { ($0 * 10000).rounded() / 10000 },
+                audioCrossfadeFrames: ProjectSettings.shared.audioCrossfadeFrames,
                 fps: fps
             )
         }
@@ -2288,6 +2306,45 @@ final class CanvasView: NSView {
         TimelineExporter.run(layers: layers, fps: ProjectSettings.shared.frameRate.fps, name: block.name, in: window)
     }
 
+    func buildFCPXMLClips(for block: CanvasItem) -> [FCPXMLExporter.ExportClip] {
+        let x0 = block.frame.maxX
+        let sw = Timeline.secondWidth
+        let clips = attachedClips(to: block).filter { $0.frame.maxX > x0 + 0.01 }
+        return clips.map { clip in
+            FCPXMLExporter.ExportClip(
+                id: clip.id,
+                url: clip.url,
+                name: clip.name,
+                kind: clip.kind,
+                timelineStart: Double((clip.frame.minX - x0) / sw),
+                sourceStart: clip.sourceStart,
+                duration: clip.duration,
+                fileDuration: clip.fileDuration,
+                layer: inferLayer(of: clip, on: block),
+                audioGainDB: clip.audioGainDB,
+                isMutedVideo: clip.kind == .video && clip.hasNativeAudio && clip.audibleRange == nil,
+                hasNativeAudio: clip.hasNativeAudio,
+                markers: clip.markers
+            )
+        }
+    }
+
+    /// Export the track attached to the block as FCPXML v1.10.
+    @objc func exportFCPXML(_ sender: Any?) {
+        guard let window, let block = targetBlock(sender) else { NSSound.beep(); return }
+        let exportClips = buildFCPXMLClips(for: block)
+        guard !exportClips.isEmpty else {
+            TimelineExporter.fail("No clips attached to this Timeline block. Snap a clip to its right edge.", in: window)
+            return
+        }
+        FCPXMLExporter.run(
+            timelineName: block.name,
+            clips: exportClips,
+            frameRate: ProjectSettings.shared.frameRate,
+            in: window
+        )
+    }
+
     // MARK: - Default block, rename, jump
 
     /// An empty canvas starts with one Timeline block whose right edge is at the origin,
@@ -2483,6 +2540,9 @@ final class CanvasView: NSView {
                 ready: $0.state == .ready,
                 title: $0.isTimeline ? $0.title : "",
                 audio: $0.audio,
+                audioGainDB: $0.audioGainDB,
+                audioFadeInSeconds: $0.audioFadeInSeconds,
+                audioFadeOutSeconds: $0.audioFadeOutSeconds,
                 subtitles: $0.subtitles,
                 markers: $0.markers,
                 note: $0.note,
@@ -2561,6 +2621,9 @@ final class CanvasView: NSView {
             guard let item = registry[st.id] else { return nil }
             if st.ready, item.state == .ready {
                 item.audio = st.audio
+                item.audioGainDB = st.audioGainDB
+                item.audioFadeInSeconds = st.audioFadeInSeconds
+                item.audioFadeOutSeconds = st.audioFadeOutSeconds
                 item.subtitles = st.subtitles
                 item.markers = st.markers
                 item.note = st.note
@@ -2575,6 +2638,9 @@ final class CanvasView: NSView {
                     item.trackEnvelopeBottom = st.trackEnvelopeBottom
                 } else {
                     item.frame.origin = st.frame.origin
+                    item.audioGainDB = st.audioGainDB
+                    item.audioFadeInSeconds = st.audioFadeInSeconds
+                    item.audioFadeOutSeconds = st.audioFadeOutSeconds
                     item.subtitles = st.subtitles
                     item.markers = st.markers
                     item.note = st.note
@@ -2863,6 +2929,7 @@ final class CanvasView: NSView {
             selection = [item.id]
             noAnimation { updateOverlay() }
             add("Export…", #selector(exportTimeline(_:)), item)
+            add("Export FCPXML…", #selector(exportFCPXML(_:)), item)
             add("Rename", #selector(renameTimeline(_:)), item)
             menu.addItem(.separator())
             add("Delete", #selector(delete(_:)), item)
@@ -3065,7 +3132,10 @@ final class CanvasView: NSView {
                 subtitles: item.subtitles.isEmpty ? nil : item.subtitles,
                 timelineBaseY: item.isTimeline ? Double(item.timelineBaseY) : nil,
                 markers: item.markers.isEmpty ? nil : item.markers,
-                note: (item.note?.isEmpty ?? true) ? nil : item.note
+                note: (item.note?.isEmpty ?? true) ? nil : item.note,
+                audioGainDB: abs(item.audioGainDB) > 1e-4 ? item.audioGainDB : nil,
+                audioFadeInSeconds: item.audioFadeInSeconds,
+                audioFadeOutSeconds: item.audioFadeOutSeconds
             )
         }
         let savedGroups = groups.map {
@@ -3081,6 +3151,7 @@ final class CanvasView: NSView {
             frameRateTitle: ProjectSettings.shared.frameRate.title,
             hideClipNames: ProjectSettings.shared.hideClipNames,
             showSubtitles: ProjectSettings.shared.showSubtitles,
+            audioCrossfadeFrames: ProjectSettings.shared.audioCrossfadeFrames,
             camera: CutboardProjectFile.Camera(
                 scale: Double(scale),
                 offsetX: Double(offset.x),
@@ -3120,6 +3191,9 @@ final class CanvasView: NSView {
         ProjectSettings.shared.hideClipNames = project.hideClipNames
         if let showSubs = project.showSubtitles {
             ProjectSettings.shared.showSubtitles = showSubs
+        }
+        if let cf = project.audioCrossfadeFrames {
+            ProjectSettings.shared.audioCrossfadeFrames = cf
         }
 
         var missingFiles: [String] = []
@@ -3182,11 +3256,17 @@ final class CanvasView: NSView {
                         item.audio = nil
                     }
                     item.restore(sourceStart: s.sourceStart, duration: s.duration, frame: savedRect)
+                    item.audioGainDB = min(max(s.audioGainDB ?? 0.0, -60.0), 24.0)
+                    item.audioFadeInSeconds = s.audioFadeInSeconds.map { max(0.0, min($0, 10.0)) }
+                    item.audioFadeOutSeconds = s.audioFadeOutSeconds.map { max(0.0, min($0, 10.0)) }
                     item.subtitles = s.subtitles ?? []
                     item.markers = s.markers ?? []
                     item.note = s.note
                 } else {
                     item.frame = savedRect
+                    item.audioGainDB = min(max(s.audioGainDB ?? 0.0, -60.0), 24.0)
+                    item.audioFadeInSeconds = s.audioFadeInSeconds.map { max(0.0, min($0, 10.0)) }
+                    item.audioFadeOutSeconds = s.audioFadeOutSeconds.map { max(0.0, min($0, 10.0)) }
                     item.subtitles = s.subtitles ?? []
                     item.markers = s.markers ?? []
                     item.note = s.note
@@ -3655,6 +3735,7 @@ extension CanvasView: NSMenuItemValidation {
         case #selector(paste(_:)): return !videoURLs(from: NSPasteboard.general).isEmpty
         case #selector(showClipInfo(_:)): return targetItem(menuItem).map { !$0.isTimeline } ?? false
         case #selector(exportTimeline(_:)): return targetBlock(menuItem) != nil
+        case #selector(exportFCPXML(_:)): return targetBlock(menuItem) != nil
         case #selector(groupSelection(_:)): return !selection.isEmpty
         case #selector(detachAudio(_:)):
             return targetItem(menuItem).map { $0.kind == .video && $0.audibleRange != nil } ?? false

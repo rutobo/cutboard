@@ -54,6 +54,13 @@ final class CanvasItem {
     /// Optional free-form note attached to the clip.
     var note: String? = nil
 
+    /// Per-clip audio gain in decibels (`0.0` = unity, range `-60.0...24.0`).
+    var audioGainDB: Double = 0.0
+    /// Explicit audio fade-in duration in seconds (`nil` = automatic cut-hygiene micro-fade).
+    var audioFadeInSeconds: Double? = nil
+    /// Explicit audio fade-out duration in seconds (`nil` = automatic cut-hygiene micro-fade).
+    var audioFadeOutSeconds: Double? = nil
+
     /// Subtitle text at `localTime` (seconds from the start of the clip).
     func subtitleText(atClipTime localTime: Double) -> String? {
         guard !subtitles.isEmpty else { return nil }
@@ -226,6 +233,9 @@ final class CanvasItem {
         subtitles = parent.subtitles
         markers = parent.markers
         note = parent.note
+        audioGainDB = parent.audioGainDB
+        audioFadeInSeconds = nil
+        audioFadeOutSeconds = parent.audioFadeOutSeconds
         trackLayer = parent.trackLayer
         setupLayer()
         if kind == .audio { styleAsAudio() }
@@ -323,6 +333,7 @@ final class CanvasItem {
         subtitles = donor.subtitles
         markers = sourceFromPath ? [] : donor.markers
         note = sourceFromPath ? nil : donor.note
+        audioGainDB = sourceFromPath ? 0.0 : donor.audioGainDB
         setupLayer()
         if resolvedKind == .audio {
             styleAsAudio()
@@ -376,6 +387,7 @@ final class CanvasItem {
                                 width: Timeline.width(forSeconds: duration - t), height: frame.height)
         let right = CanvasItem(pieceOf: self, sourceStart: sourceStart + t,
                                duration: duration - t, frame: rightFrame)
+        audioFadeOutSeconds = nil
         duration = t
         frame.size.width = Timeline.width(forSeconds: t)
         relayout()

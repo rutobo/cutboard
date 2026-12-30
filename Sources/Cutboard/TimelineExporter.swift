@@ -33,6 +33,7 @@ enum TimelineExporter {
             session.outputURL = url
             session.outputFileType = .mp4
             session.videoComposition = built.videoComposition
+            session.audioMix = built.audioMix
             session.shouldOptimizeForNetworkUse = true
 
             // Progress sheet with a Cancel button.
@@ -86,6 +87,7 @@ enum TimelineExporter {
         session.outputURL = url
         session.outputFileType = .mp4
         session.videoComposition = built.videoComposition
+        session.audioMix = built.audioMix
         session.shouldOptimizeForNetworkUse = true
 
         await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in

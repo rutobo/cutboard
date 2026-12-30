@@ -114,7 +114,8 @@ Clips placed end-to-end on the same track form a chain:
 - Detached audio clips behave like normal canvas items: move, trim, razor-cut, group, or delete them. While placed flush beneath video (or in the same stack/chain), they play and export together; moved away, they do not.
 - **Merge video and audio:** select a muted video clip and an audio clip (`Shift`+click or marquee), then right-click → **Merge Video and Audio** (or **Edit → Merge Video and Audio**). If the audio overlaps the video in time, it stays aligned; otherwise it aligns to the start of the video.
 - Trimming and razor-cutting video with attached audio keeps video and audio in sync.
-- Detaching and merging are undoable with `⌘Z`.
+- **Audio cut hygiene:** each clip supports per-clip volume gain (`-60..+24 dB`) and optional explicit fade-in/fade-out (`set_clip_audio`), and `audio_crossfade_frames` (default `2` frames) automatically applies short click-free micro-fades at cuts during both live playback and MP4 export.
+- Detaching, merging, and audio gain/fade changes are undoable with `⌘Z`.
 
 ## Timeline & Export
 
@@ -124,7 +125,8 @@ Clips placed end-to-end on the same track form a chain:
 - **Add another `Timeline` block:** `⌘T`, **File → Add Timeline**, or right-click empty canvas → **Add Timeline**.
 - **Attach a track:** drag a clip to the right edge of the block — it snaps flush (pink line). Clips placed within the timeline's track corridor (including stacked layers above/below and clips after horizontal gaps, up to any subsequent `Timeline` block) belong to that timeline's sequence for preview and export.
 - Moving the `Timeline` block **moves its entire attached sequence with it**. A `Timeline` block cannot be trimmed or split.
-- **Export:** `⌘E`, **File → Export Timeline…**, or right-click the block → **Export…**. Saves an `.mp4` (H.264/AAC) with a progress dialog and Cancel button, then reveals the exported file in Finder.
+- **Export MP4:** `⌘E`, **File → Export Timeline…**, or right-click the block → **Export…**. Saves an `.mp4` (H.264/AAC) with a progress dialog and Cancel button, then reveals the exported file in Finder.
+- **Export FCPXML:** `⇧⌘E`, **File → Export FCPXML…**, right-click the block → **Export FCPXML…**, or MCP `export_fcpxml`. Exports valid FCPXML v1.10 (preserving multi-layer lanes, gaps, audio gain, and clip markers) for DaVinci Resolve and Final Cut Pro.
 - Time `0` of the exported video is the right edge of the `Timeline` block. Stacked clips export just as they preview: top clip visible, all audio tracks mixed. Output resolution matches the first clip (others are letterboxed/pillarboxed to fit); frame rate comes from project settings.
 - **Clicking a `Timeline` block** places the playhead at time `0` of its track (and updates the floating preview if open).
 - **Play timeline from start:** select the `Timeline` block and press `Space`.
@@ -186,20 +188,25 @@ AI agents do not need to compute pixel coordinates (`1 second = 16 world units`)
 - While an external MCP client is running a tool or holds an open transaction, a subtle **AI activity HUD pill** appears at the top of the canvas.
 - Clips and timelines created or modified in the latest AI pass receive a temporary **teal highlight outline** (auto-fades after a few seconds or clears immediately when you click the canvas).
 
-### Available MCP Tools (49)
+### Available MCP Tools (51)
 
 | Category | Tools |
 |---|---|
-| **Inspection, Selection & Camera** | `get_state` (includes `project_path`, `is_document_edited`, per-clip `timeline_id` / `layer` / `timeline_start_seconds`, notes & markers), `get_selection_context` (selected clips/groups, playhead, same-layer neighbors, overlapping layers, surrounding transcript), `select_items`, `focus_items` (smooth camera fly-to for clips, groups, or timelines), `zoom_to_fit` |
+| **Inspection, Selection & Camera** | `get_state` (includes `project_path`, `is_document_edited`, per-clip `timeline_id` / `layer` / `timeline_start_seconds`, notes, markers & audio settings), `get_selection_context` (selected clips/groups, playhead, same-layer neighbors, overlapping layers, surrounding transcript), `select_items`, `focus_items` (smooth camera fly-to for clips, groups, or timelines), `zoom_to_fit` |
 | **Media & Non-Destructive Subclips** | `import_media`, `import_fcpxml`, `create_subclip` (extract `[start, end]` or clone from `source_id`/`path` without modifying the source; supports `mute_audio`, `audio_only`, and semantic placement) |
 | **Declarative Assembly & Placement** | `add_timeline`, `rename_timeline`, `assemble_timeline` (`create` / `replace` / `append` multi-layer sequences in one Undo step with frame quantization), `place_clip` (`timeline_id` + `layer` + `at_seconds`, `after_item_id`, `before_item_id`, `above_item_id`, `below_item_id`), `move_items` |
 | **Clip & Ripple Editing** | `split_clip`, `trim_clip`, `delete_items`, `ripple_delete` (by clip IDs or `[start_seconds, end_seconds]` range with auto-split on straddling clips), `close_gaps` (per-layer or whole-timeline while preserving B-roll sync) |
-| **Audio, Groups, Markers & Notes** | `detach_audio`, `merge_audio`, `group_items`, `ungroup_items`, `set_group_color` (color, name, and zone note), `add_marker`, `remove_marker`, `list_markers`, `set_clip_note` |
+| **Audio, Groups, Markers & Notes** | `detach_audio`, `merge_audio`, `set_clip_audio` (per-clip `gain_db`, `fade_in_seconds`, `fade_out_seconds`), `group_items`, `ungroup_items`, `set_group_color` (color, name, and zone note), `add_marker`, `remove_marker`, `list_markers`, `set_clip_note` |
 | **Transactional Undo** | `begin_transaction`, `commit_transaction`, `rollback_transaction`, `batch` (atomic rollback on error by default), `undo`, `redo` |
 | **Project Checkpoints & UI Panels** | `save_project`, `open_project`, `toggle_transcript_panel` |
 | **Vision, Speech & Media Analysis** | `render_contact_sheet` (full overview, zoomed `start`/`duration` window, or frame-exact `timestamps` in `source`/`clip` space), `transcribe_clip` (with `word_timestamps` saved in project), `get_transcript` (read cached per-clip, per-timeline, or canvas-wide transcript index), `search_transcript` (text/regex search returning word-level & timeline timestamps), `analyze_audio` (native speech/silence intervals, dBFS stats, envelope, beats/BPM), `detect_scenes` (native shot boundaries + black/blur/shake defect detection), `list_whisper_models`, `download_whisper_model` |
 | **Pre-Handoff QA & Timeline Vision** | `validate_timeline` (automated checks for flash gaps, black gaps, sliver clips, same-layer overlaps, pre-origin clips, and mid-word speech cuts), `render_timeline_sheet` (composed multi-layer timeline contact sheet with layer/gap badges), `inspect_cuts` (side-by-side `OUT \| IN` frame-pair contact sheet for every visible cut with pagination) |
-| **Settings & Export** | `set_project_settings`, `export_timeline` |
+| **Settings & Export** | `set_project_settings` (frame rate, clip names, subtitles, `audio_crossfade_frames`), `export_timeline` (MP4), `export_fcpxml` (FCPXML v1.10) |
+
+### MCP Prompts, Resources & Agent Skill
+- **Built-in Prompts (`prompts/list`, `prompts/get`):** `organize_raw_takes`, `strip_silences`, `assemble_aroll_broll`, `rework_selection`, `pre_handoff_qa`.
+- **Built-in Resources (`resources/list`, `resources/read`):** `cutboard://guide/conventions` (Markdown), `cutboard://state/canvas` (live JSON), `cutboard://state/selection` (live JSON).
+- **Portable Agent Skill:** load `skills/cutboard-editor/SKILL.md` in Claude Code, Antigravity, Cursor, or Codex for ready-to-use Cutboard editing conventions and QA workflows.
 
 ## Copy & Paste
 
@@ -220,7 +227,8 @@ AI agents do not need to compute pixel coordinates (`1 second = 16 world units`)
 | `⌘I` | Import video or audio |
 | `T` | Jump to Timeline block (cycles through blocks) |
 | `⌘T` | Add Timeline block |
-| `⌘E` | Export timeline |
+| `⌘E` | Export timeline (MP4) |
+| `⇧⌘E` | Export FCPXML… |
 | `⌘C` / `⌘V` | Copy / Paste |
 | `⌫` | Delete |
 | `⌘A` | Select all |

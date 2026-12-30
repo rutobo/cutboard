@@ -65,6 +65,9 @@ struct CutboardProjectFile: Codable {
         var timelineBaseY: Double?
         var markers: [ClipMarker]?
         var note: String?
+        var audioGainDB: Double?
+        var audioFadeInSeconds: Double?
+        var audioFadeOutSeconds: Double?
     }
 
     struct Group: Codable {
@@ -79,6 +82,7 @@ struct CutboardProjectFile: Codable {
     var frameRateTitle: String
     var hideClipNames: Bool
     var showSubtitles: Bool?
+    var audioCrossfadeFrames: Int?
     var camera: Camera
     var items: [Item]
     var groups: [Group]

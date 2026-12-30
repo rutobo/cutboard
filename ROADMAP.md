@@ -59,9 +59,9 @@ The spatial canvas remains the core foundation — it is Cutboard's biggest adva
 
 ---
 
-## Phase 5 — Editing Hygiene, Portability & Smart MCP
+## Phase 5 — Editing Hygiene, Portability & Smart MCP ✅
 *Goal: smooth playback review and seamless interoperability with external agents and pro NLEs.*
 
-- **FCPXML export** (pairing with the existing `FCPXMLImporter`): hand off an AI-assembled, human-refined timeline directly into DaVinci Resolve or Final Cut Pro for final color grading and sound mixing.
-- **Audio cut hygiene:** per-clip gain (volume) and short audio crossfades (2–4 frames) at cuts to eliminate clicks/pops during review.
-- **MCP Prompts & Resources + Agent Skill:** expose built-in editing recipes (`prompts/list` — e.g., organize raw takes, strip silences, assemble A-roll + B-roll) and canvas conventions directly from the MCP server so any external agent (Claude, Antigravity, Cursor, Codex) works effectively out of the box.
+- [x] **FCPXML export (`export_fcpxml`, `⇧⌘E`, `FCPXMLExporter.swift`):** export an AI-assembled, human-refined timeline as valid FCPXML v1.10 (preserving multi-layer lanes, gaps, volume adjustments, and clip markers) for DaVinci Resolve, Final Cut Pro, and round-trip import via `FCPXMLImporter`.
+- [x] **Audio cut hygiene (`set_clip_audio`, `audio_crossfade_frames`):** per-clip volume gain (`-60..+24 dB`), optional explicit fade-in/fade-out, and automatic short micro-fades (default 2 frames) applied via `AVMutableAudioMix` in both live playback and MP4 export to eliminate clicks/pops at cuts.
+- [x] **MCP Prompts & Resources + Agent Skill (`MCPCatalog.swift`, `skills/cutboard-editor/SKILL.md`):** expose 5 built-in editing recipes (`prompts/list` / `prompts/get`), 3 MCP resources (`cutboard://guide/conventions`, live `cutboard://state/canvas`, live `cutboard://state/selection`), and a portable external Agent Skill so Claude, Antigravity, Cursor, and Codex work effectively out of the box.

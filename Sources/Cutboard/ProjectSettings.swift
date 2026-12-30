@@ -40,6 +40,7 @@ extension Notification.Name {
     static let frameRateDidChange = Notification.Name("CutboardFrameRateDidChange")
     static let clipNamesVisibilityDidChange = Notification.Name("CutboardClipNamesVisibilityDidChange")
     static let subtitlesVisibilityDidChange = Notification.Name("CutboardSubtitlesVisibilityDidChange")
+    static let audioSettingsDidChange = Notification.Name("CutboardAudioSettingsDidChange")
 }
 
 /// Project settings. Singleton for the active project, backed by UserDefaults.
@@ -79,9 +80,29 @@ final class ProjectSettings {
         }
     }
 
+    private let audioCrossfadeKey = "audioCrossfadeFrames"
+    private var _audioCrossfadeFrames: Int = 2
+
+    /// Automatic cut-hygiene audio crossfade duration in frames (0 disables, clamped 0...12).
+    var audioCrossfadeFrames: Int {
+        get { _audioCrossfadeFrames }
+        set {
+            let clamped = min(max(newValue, 0), 12)
+            guard clamped != _audioCrossfadeFrames else { return }
+            _audioCrossfadeFrames = clamped
+            UserDefaults.standard.set(clamped, forKey: audioCrossfadeKey)
+            NotificationCenter.default.post(name: .audioSettingsDidChange, object: self)
+        }
+    }
+
     private init() {
         hideClipNames = UserDefaults.standard.object(forKey: hideNamesKey) as? Bool ?? true
         showSubtitles = UserDefaults.standard.object(forKey: showSubtitlesKey) as? Bool ?? true
+        if let savedCrossfade = UserDefaults.standard.object(forKey: audioCrossfadeKey) as? Int {
+            _audioCrossfadeFrames = min(max(savedCrossfade, 0), 12)
+        } else {
+            _audioCrossfadeFrames = 2
+        }
         let saved = UserDefaults.standard.string(forKey: key)
         frameRate = FrameRate.all.first { $0.title == saved } ?? .standard
     }

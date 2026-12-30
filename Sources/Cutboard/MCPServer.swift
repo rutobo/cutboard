@@ -352,6 +352,10 @@ enum MCPTools {
                         "type": "boolean",
                         "description": "Show transcribed subtitles overlay on the video viewport.",
                     ],
+                    "audio_crossfade_frames": [
+                        "type": "integer",
+                        "description": "Automatic cut-hygiene audio crossfade duration in frames (0 disables, default: 2, range 0..12).",
+                    ],
                 ],
             ],
         ],
@@ -876,6 +880,45 @@ enum MCPTools {
                 ],
             ],
         ],
+        [
+            "name": "set_clip_audio",
+            "description": "Adjust per-clip audio gain (in dB) and explicit audio fade-in/fade-out durations for one or more clips. Applied in both live playback and MP4 export.",
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "id": ["type": "string", "description": "UUID of a single clip to update."],
+                    "ids": [
+                        "type": "array",
+                        "items": ["type": "string"],
+                        "description": "Array of clip UUIDs to update together.",
+                    ],
+                    "gain_db": [
+                        "type": "number",
+                        "description": "Clip audio gain in decibels (0 = unity, clamped -60..24; <= -60 mutes).",
+                    ],
+                    "fade_in_seconds": [
+                        "type": ["number", "null"],
+                        "description": "Explicit fade-in duration in seconds (0..10). Pass null or a negative value to reset to automatic cut-hygiene micro-fade.",
+                    ],
+                    "fade_out_seconds": [
+                        "type": ["number", "null"],
+                        "description": "Explicit fade-out duration in seconds (0..10). Pass null or a negative value to reset to automatic cut-hygiene micro-fade.",
+                    ],
+                ],
+            ],
+        ],
+        [
+            "name": "export_fcpxml",
+            "description": "Export a Timeline block and its attached clips, multi-layer lanes, audio gain adjustments, and markers to FCPXML v1.10 (compatible with DaVinci Resolve, Final Cut Pro, and Cutboard's FCPXML importer).",
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "output_path": ["type": "string", "description": "Absolute destination path ('.fcpxml' is appended automatically if omitted)."],
+                    "timeline_id": ["type": "string", "description": "Optional Timeline block UUID (defaults to selected block or the only block)."],
+                ],
+                "required": ["output_path"],
+            ],
+        ],
     ]
 }
 
@@ -906,10 +949,12 @@ enum MCPStdioServer {
                     "protocolVersion": clientVersion ?? protocolVersion,
                     "capabilities": [
                         "tools": ["listChanged": false],
+                        "prompts": ["listChanged": false],
+                        "resources": ["subscribe": false, "listChanged": false],
                     ],
                     "serverInfo": [
                         "name": "cutboard",
-                        "version": "0.1.0",
+                        "version": "1.0.0",
                     ],
                 ]
                 if hasID { sendResult(id: id, result: result) }
@@ -922,6 +967,44 @@ enum MCPStdioServer {
 
             case "tools/list":
                 if hasID { sendResult(id: id, result: ["tools": MCPTools.all]) }
+
+            case "prompts/list":
+                if hasID { sendResult(id: id, result: ["prompts": MCPCatalog.prompts]) }
+
+            case "prompts/get":
+                guard hasID else { break }
+                let promptName = params["name"] as? String ?? ""
+                let rawArgs = params["arguments"] as? [String: Any] ?? [:]
+                var stringArgs: [String: String] = [:]
+                for (key, value) in rawArgs {
+                    if let str = value as? String {
+                        stringArgs[key] = str
+                    } else if !(value is NSNull) {
+                        stringArgs[key] = String(describing: value)
+                    }
+                }
+                if let promptResult = MCPCatalog.getPrompt(name: promptName, arguments: stringArgs) {
+                    sendResult(id: id, result: promptResult)
+                } else {
+                    sendError(id: id, code: -32602, message: "Unknown prompt: \(promptName)")
+                }
+
+            case "resources/list":
+                if hasID { sendResult(id: id, result: ["resources": MCPCatalog.resources]) }
+
+            case "resources/read":
+                guard hasID else { break }
+                let uri = params["uri"] as? String ?? ""
+                guard MCPCatalog.hasResource(uri: uri) else {
+                    sendError(id: id, code: -32602, message: "Unknown resource: \(uri)")
+                    break
+                }
+                switch MCPCatalog.readResource(uri: uri) {
+                case .success(let resourceResult):
+                    sendResult(id: id, result: resourceResult)
+                case .failure(let err):
+                    sendError(id: id, code: -32000, message: err.message)
+                }
 
             case "tools/call":
                 guard hasID else { break }
@@ -959,7 +1042,7 @@ enum MCPStdioServer {
         }
     }
 
-    private static func prettyJSON(_ object: Any) -> String {
+    static func prettyJSON(_ object: Any) -> String {
         guard JSONSerialization.isValidJSONObject(object),
               let data = try? JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys]),
               let str = String(data: data, encoding: .utf8) else {

@@ -867,17 +867,24 @@ extension CanvasView {
                 }
                 ProjectSettings.shared.frameRate = fr
             }
-            if let hide = args["hide_clip_names"] as? Bool {
+            if let hide = boolArg(args, "hide_clip_names") {
                 ProjectSettings.shared.hideClipNames = hide
             }
-            if let showSubs = args["show_subtitles"] as? Bool {
+            if let showSubs = boolArg(args, "show_subtitles") {
                 ProjectSettings.shared.showSubtitles = showSubs
+            }
+            if args["audio_crossfade_frames"] != nil {
+                guard let cf = intArg(args, "audio_crossfade_frames") else {
+                    return .failure(.init(message: "Parameter 'audio_crossfade_frames' must be an integer (0..12)."))
+                }
+                ProjectSettings.shared.audioCrossfadeFrames = min(max(cf, 0), 12)
             }
             return .success([
                 "frame_rate": ProjectSettings.shared.frameRate.title,
                 "fps": ProjectSettings.shared.frameRate.fps,
                 "hide_clip_names": ProjectSettings.shared.hideClipNames,
                 "show_subtitles": ProjectSettings.shared.showSubtitles,
+                "audio_crossfade_frames": ProjectSettings.shared.audioCrossfadeFrames,
             ])
 
         case "export_timeline":
@@ -1232,6 +1239,134 @@ extension CanvasView {
                 "visible": isTranscriptPanelVisible,
                 "timeline_id": targetTimelineID?.uuidString ?? NSNull(),
             ])
+
+        case "set_clip_audio":
+            var rawIDs: [String] = []
+            if let single = args["id"] as? String, !single.isEmpty {
+                rawIDs.append(single)
+            }
+            if let list = args["ids"] as? [String] {
+                rawIDs.append(contentsOf: list)
+            }
+            guard !rawIDs.isEmpty else {
+                return .failure(.init(message: "Provide 'id' or a non-empty 'ids' array of clip UUIDs."))
+            }
+
+            var seen = Set<UUID>()
+            var targets: [CanvasItem] = []
+            for raw in rawIDs {
+                guard let uuid = UUID(uuidString: raw),
+                      let clip = item(with: uuid), !clip.isTimeline else {
+                    return .failure(.init(message: "Clip not found: \(raw)"))
+                }
+                if seen.insert(uuid).inserted {
+                    targets.append(clip)
+                }
+            }
+
+            let hasGain = args.keys.contains("gain_db")
+            let hasFadeIn = args.keys.contains("fade_in_seconds")
+            let hasFadeOut = args.keys.contains("fade_out_seconds")
+            guard hasGain || hasFadeIn || hasFadeOut else {
+                return .failure(.init(message: "Provide at least one of 'gain_db', 'fade_in_seconds', or 'fade_out_seconds'."))
+            }
+
+            var newGain: Double? = nil
+            if hasGain {
+                guard let g = doubleArg(args, "gain_db") else {
+                    return .failure(.init(message: "Parameter 'gain_db' must be a finite number (-60..24)."))
+                }
+                newGain = min(max(g, -60.0), 24.0)
+            }
+
+            var newFadeIn: Double?? = nil
+            if hasFadeIn {
+                if args["fade_in_seconds"] is NSNull {
+                    newFadeIn = .some(nil)
+                } else if let v = doubleArg(args, "fade_in_seconds") {
+                    newFadeIn = .some(v < 0 ? nil : min(v, 10.0))
+                } else {
+                    return .failure(.init(message: "Parameter 'fade_in_seconds' must be a number (0..10), negative, or null."))
+                }
+            }
+
+            var newFadeOut: Double?? = nil
+            if hasFadeOut {
+                if args["fade_out_seconds"] is NSNull {
+                    newFadeOut = .some(nil)
+                } else if let v = doubleArg(args, "fade_out_seconds") {
+                    newFadeOut = .some(v < 0 ? nil : min(v, 10.0))
+                } else {
+                    return .failure(.init(message: "Parameter 'fade_out_seconds' must be a number (0..10), negative, or null."))
+                }
+            }
+
+            let before = snapshot()
+            for clip in targets {
+                if let g = newGain { clip.audioGainDB = g }
+                if let fi = newFadeIn { clip.audioFadeInSeconds = fi }
+                if let fo = newFadeOut { clip.audioFadeOutSeconds = fo }
+            }
+            if before != snapshot() {
+                recordUndo(before, name: "Clip Audio")
+            }
+            cachedSequence = nil
+
+            let updated: [[String: Any]] = targets.map { clip in
+                [
+                    "id": clip.id.uuidString,
+                    "name": clip.name,
+                    "audio_gain_db": round3(clip.audioGainDB),
+                    "audio_fade_in_seconds": clip.audioFadeInSeconds.map { round3($0) } ?? NSNull(),
+                    "audio_fade_out_seconds": clip.audioFadeOutSeconds.map { round3($0) } ?? NSNull(),
+                    "has_audio": clip.audibleRange != nil,
+                ]
+            }
+            return .success([
+                "updated_count": updated.count,
+                "clips": updated,
+            ])
+
+        case "export_fcpxml":
+            guard let rawOutPath = args["output_path"] as? String,
+                  !rawOutPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return .failure(.init(message: "Parameter 'output_path' is required."))
+            }
+            let timeline: CanvasItem
+            switch resolveTimelineBlock(args) {
+            case .success(let block): timeline = block
+            case .failure(let err): return .failure(err)
+            }
+            let exportClips = buildFCPXMLClips(for: timeline)
+            guard !exportClips.isEmpty else {
+                return .failure(.init(message: "No clips attached to Timeline block '\(timeline.name)'."))
+            }
+            var outURL = URL(fileURLWithPath: (rawOutPath as NSString).expandingTildeInPath)
+            if outURL.pathExtension.isEmpty {
+                outURL = outURL.appendingPathExtension("fcpxml")
+            }
+            let rate = ProjectSettings.shared.frameRate
+            switch await FCPXMLExporter.exportHeadless(
+                timelineName: timeline.name,
+                clips: exportClips,
+                frameRate: rate,
+                to: outURL
+            ) {
+            case .success(let summary):
+                return .success([
+                    "output_path": summary.outputPath,
+                    "timeline_id": timeline.id.uuidString,
+                    "timeline_name": timeline.name,
+                    "format_version": "1.10",
+                    "fps": rate.fps,
+                    "duration_seconds": round3(summary.durationSeconds),
+                    "clip_count": summary.clipCount,
+                    "asset_count": summary.assetCount,
+                    "marker_count": summary.markerCount,
+                ])
+            case .failure(let err):
+                return .failure(err)
+            }
 
         default:
             return .failure(.init(message: "Unknown tool: \(name)"))
@@ -2375,6 +2510,15 @@ extension CanvasView {
             dict["file_duration_seconds"] = item.fileDuration
             dict["aspect"] = Double(item.aspect)
             dict["has_audio"] = item.audibleRange != nil
+            if abs(item.audioGainDB) > 1e-4 {
+                dict["audio_gain_db"] = round3(item.audioGainDB)
+            }
+            if let fadeIn = item.audioFadeInSeconds {
+                dict["audio_fade_in_seconds"] = round3(fadeIn)
+            }
+            if let fadeOut = item.audioFadeOutSeconds {
+                dict["audio_fade_out_seconds"] = round3(fadeOut)
+            }
             dict["subtitles_count"] = item.subtitles.count
             if let block = ownerTimeline(of: item) {
                 dict["timeline_id"] = block.id.uuidString
@@ -2411,6 +2555,7 @@ extension CanvasView {
                 "fps": settings.frameRate.fps,
                 "hide_clip_names": settings.hideClipNames,
                 "show_subtitles": settings.showSubtitles,
+                "audio_crossfade_frames": settings.audioCrossfadeFrames,
                 "second_width_world_units": Double(Timeline.secondWidth),
             ],
             "camera": [
