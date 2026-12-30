@@ -1155,8 +1155,266 @@ extension CanvasView {
             zoomToFit(nil)
             return .success(["scale": Double(scale), "offset": ["x": Double(offset.x), "y": Double(offset.y)]])
 
+        case "validate_timeline":
+            return mcpValidateTimeline(args)
+
+        case "render_timeline_sheet":
+            return await mcpRenderTimelineSheet(args)
+
+        case "inspect_cuts":
+            return await mcpInspectCuts(args)
+
         default:
             return .failure(.init(message: "Unknown tool: \(name)"))
+        }
+    }
+
+    // MARK: - Timeline QA Helpers (MCP)
+
+    private func resolveTimelineBlock(_ args: [String: Any]) -> Result<CanvasItem, MCPError> {
+        if let tlID = args["timeline_id"] as? String, !tlID.isEmpty {
+            guard let uuid = UUID(uuidString: tlID),
+                  let block = item(with: uuid), block.isTimeline else {
+                return .failure(.init(message: "Timeline block not found: \(tlID)"))
+            }
+            return .success(block)
+        }
+        guard let block = targetBlock(nil) else {
+            return .failure(.init(message: "Timeline block not found."))
+        }
+        return .success(block)
+    }
+
+    private func parseTimestampsArg(_ args: [String: Any]) -> Result<[Double]?, MCPError> {
+        guard let rawTs = args["timestamps"] else { return .success(nil) }
+        guard let arr = rawTs as? [Any], !arr.isEmpty else {
+            return .failure(.init(message: "'timestamps' must be a non-empty array of numbers."))
+        }
+        var parsed: [Double] = []
+        parsed.reserveCapacity(arr.count)
+        for elem in arr {
+            if let n = elem as? NSNumber {
+                guard CFGetTypeID(n) != CFBooleanGetTypeID() else {
+                    return .failure(.init(message: "'timestamps' must contain only finite numbers."))
+                }
+                let d = n.doubleValue
+                guard d.isFinite else {
+                    return .failure(.init(message: "'timestamps' must contain only finite numbers."))
+                }
+                parsed.append(d)
+            } else if let d = elem as? Double, d.isFinite {
+                parsed.append(d)
+            } else if let i = elem as? Int {
+                parsed.append(Double(i))
+            } else {
+                return .failure(.init(message: "'timestamps' must contain only finite numbers."))
+            }
+        }
+        return .success(parsed)
+    }
+
+    private func mcpValidateTimeline(_ args: [String: Any]) -> Result<[String: Any], MCPError> {
+        let timeline: CanvasItem
+        switch resolveTimelineBlock(args) {
+        case .success(let block): timeline = block
+        case .failure(let err): return .failure(err)
+        }
+
+        let flashGapMax = doubleArg(args, "flash_gap_max_seconds")
+        if args["flash_gap_max_seconds"] != nil && flashGapMax == nil {
+            return .failure(.init(message: "'flash_gap_max_seconds' must be a finite number."))
+        }
+        let minClipDur = doubleArg(args, "min_clip_duration_seconds")
+        if args["min_clip_duration_seconds"] != nil && minClipDur == nil {
+            return .failure(.init(message: "'min_clip_duration_seconds' must be a finite number."))
+        }
+        let midWordMargin = doubleArg(args, "mid_word_margin_seconds")
+        if args["mid_word_margin_seconds"] != nil && midWordMargin == nil {
+            return .failure(.init(message: "'mid_word_margin_seconds' must be a finite number."))
+        }
+
+        let options = TimelineValidator.Options(
+            flashGapMaxSeconds: flashGapMax ?? 0.15,
+            minClipDurationSeconds: minClipDur ?? 0.3,
+            midWordMarginSeconds: midWordMargin ?? 0.025
+        )
+
+        let x0 = timeline.frame.maxX
+        let sw = Timeline.secondWidth
+        let snapshots: [TimelineValidator.ClipSnapshot] = attachedClips(to: timeline).map { clip in
+            let tlStart = Double((clip.frame.minX - x0) / sw)
+            let tlEnd = tlStart + clip.duration
+            let hasAudibleAudio = clip.audio != nil
+                && (clip.audibleRange.map { $0.upperBound - $0.lowerBound > 1e-4 } ?? false)
+            return TimelineValidator.ClipSnapshot(
+                id: clip.id,
+                name: clip.name,
+                kind: clip.kind,
+                layer: inferLayer(of: clip, on: timeline),
+                order: clip.frame.minY,
+                timelineStart: tlStart,
+                timelineEnd: tlEnd,
+                sourceStart: clip.sourceStart,
+                duration: clip.duration,
+                hasAudibleAudio: hasAudibleAudio,
+                subtitles: clip.subtitles
+            )
+        }
+
+        let report = TimelineValidator.validate(
+            timelineID: timeline.id,
+            timelineName: timeline.name,
+            fps: ProjectSettings.shared.frameRate.fps,
+            clips: snapshots,
+            options: options
+        )
+        return .success(report)
+    }
+
+    private func mcpRenderTimelineSheet(_ args: [String: Any]) async -> Result<[String: Any], MCPError> {
+        let timeline: CanvasItem
+        switch resolveTimelineBlock(args) {
+        case .success(let block): timeline = block
+        case .failure(let err): return .failure(err)
+        }
+
+        let explicitTimestamps: [Double]?
+        switch parseTimestampsArg(args) {
+        case .success(let ts): explicitTimestamps = ts
+        case .failure(let err): return .failure(err)
+        }
+
+        let startArg = doubleArg(args, "start")
+        if args["start"] != nil && startArg == nil {
+            return .failure(.init(message: "'start' must be a finite number."))
+        }
+        let durArg = doubleArg(args, "duration")
+        if args["duration"] != nil {
+            guard let d = durArg, d > 0 else {
+                return .failure(.init(message: "'duration' must be a positive number."))
+            }
+        }
+
+        let frameCount = intArg(args, "frame_count") ?? 12
+        let tileWidth = intArg(args, "tile_width") ?? 320
+        let columns = intArg(args, "columns") ?? 4
+        let showLayerBadges = boolArg(args, "show_layer_badges") ?? true
+        let outputPath = args["output_path"] as? String
+
+        let x0 = timeline.frame.maxX
+        let sw = Timeline.secondWidth
+        let clips = attachedClips(to: timeline).filter { $0.frame.maxX > x0 + 0.01 }
+        guard !clips.isEmpty else {
+            return .failure(.init(message: "No video attached to Timeline block '\(timeline.name)'."))
+        }
+
+        let layers = clips.map {
+            SequenceBuilder.Layer(item: $0, start: Double(($0.frame.minX - x0) / sw), order: $0.frame.minY)
+        }
+        let videoMeta: [TimelineSheetRenderer.VideoClipMeta] = clips.compactMap { clip in
+            guard clip.kind == .video else { return nil }
+            let tlStart = Double((clip.frame.minX - x0) / sw)
+            return TimelineSheetRenderer.VideoClipMeta(
+                id: clip.id,
+                name: clip.name,
+                layer: inferLayer(of: clip, on: timeline),
+                order: clip.frame.minY,
+                start: tlStart,
+                end: tlStart + clip.duration
+            )
+        }
+
+        do {
+            let result = try await TimelineSheetRenderer.renderTimelineSheet(
+                timelineID: timeline.id,
+                timelineName: timeline.name,
+                layers: layers,
+                videoMeta: videoMeta,
+                fps: ProjectSettings.shared.frameRate.fps,
+                start: startArg,
+                duration: durArg,
+                timestamps: explicitTimestamps,
+                frameCount: frameCount,
+                tileWidth: tileWidth,
+                columns: columns,
+                showLayerBadges: showLayerBadges,
+                outputPath: outputPath
+            )
+            return .success(result)
+        } catch let err as MCPError {
+            return .failure(err)
+        } catch {
+            return .failure(.init(message: "Failed to render timeline sheet: \(error.localizedDescription)"))
+        }
+    }
+
+    private func mcpInspectCuts(_ args: [String: Any]) async -> Result<[String: Any], MCPError> {
+        let timeline: CanvasItem
+        switch resolveTimelineBlock(args) {
+        case .success(let block): timeline = block
+        case .failure(let err): return .failure(err)
+        }
+
+        let startArg = doubleArg(args, "start")
+        if args["start"] != nil && startArg == nil {
+            return .failure(.init(message: "'start' must be a finite number."))
+        }
+        let durArg = doubleArg(args, "duration")
+        if args["duration"] != nil {
+            guard let d = durArg, d > 0 else {
+                return .failure(.init(message: "'duration' must be a positive number."))
+            }
+        }
+
+        let offset = intArg(args, "offset") ?? 0
+        let maxCuts = intArg(args, "max_cuts") ?? 12
+        let tileWidth = intArg(args, "tile_width") ?? 280
+        let pairsPerRow = intArg(args, "pairs_per_row") ?? 2
+        let outputPath = args["output_path"] as? String
+
+        let x0 = timeline.frame.maxX
+        let sw = Timeline.secondWidth
+        let clips = attachedClips(to: timeline).filter { $0.frame.maxX > x0 + 0.01 }
+        guard !clips.isEmpty else {
+            return .failure(.init(message: "No video attached to Timeline block '\(timeline.name)'."))
+        }
+
+        let layers = clips.map {
+            SequenceBuilder.Layer(item: $0, start: Double(($0.frame.minX - x0) / sw), order: $0.frame.minY)
+        }
+        let videoMeta: [TimelineSheetRenderer.VideoClipMeta] = clips.compactMap { clip in
+            guard clip.kind == .video else { return nil }
+            let tlStart = Double((clip.frame.minX - x0) / sw)
+            return TimelineSheetRenderer.VideoClipMeta(
+                id: clip.id,
+                name: clip.name,
+                layer: inferLayer(of: clip, on: timeline),
+                order: clip.frame.minY,
+                start: tlStart,
+                end: tlStart + clip.duration
+            )
+        }
+
+        do {
+            let result = try await TimelineSheetRenderer.inspectCuts(
+                timelineID: timeline.id,
+                timelineName: timeline.name,
+                layers: layers,
+                videoMeta: videoMeta,
+                fps: ProjectSettings.shared.frameRate.fps,
+                start: startArg,
+                duration: durArg,
+                offset: offset,
+                maxCuts: maxCuts,
+                tileWidth: tileWidth,
+                pairsPerRow: pairsPerRow,
+                outputPath: outputPath
+            )
+            return .success(result)
+        } catch let err as MCPError {
+            return .failure(err)
+        } catch {
+            return .failure(.init(message: "Failed to inspect timeline cuts: \(error.localizedDescription)"))
         }
     }
 

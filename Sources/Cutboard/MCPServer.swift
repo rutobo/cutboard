@@ -715,6 +715,58 @@ enum MCPTools {
                 ],
             ],
         ],
+        [
+            "name": "validate_timeline",
+            "description": "Run fast structural and editorial QA diagnostics on a timeline: detects pre-origin clip heads, ultra-short sliver clips, same-layer overlaps, flash gaps, composed black video gaps, and mid-word speech cuts.",
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "timeline_id": ["type": "string", "description": "Optional Timeline block UUID (defaults to selected or sole timeline)."],
+                    "flash_gap_max_seconds": ["type": "number", "description": "Maximum gap duration in seconds flagged as a flash gap or severe black gap (default: 0.15, range 0.01..2.0)."],
+                    "min_clip_duration_seconds": ["type": "number", "description": "Minimum clip duration in seconds before flagging a sliver clip (default: 0.3, range 0.01..5.0)."],
+                    "mid_word_margin_seconds": ["type": "number", "description": "Minimum margin inside a spoken word in seconds to flag a mid-word cut (default: 0.025, range 0.005..0.2)."],
+                ],
+            ],
+        ],
+        [
+            "name": "render_timeline_sheet",
+            "description": "Render a composed contact-sheet JPEG of the assembled timeline (reflecting multi-layer compositing and black gaps) with burned-in timestamps and optional layer/GAP badges. Open the returned output_path with an image viewer to visually review the edit.",
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "timeline_id": ["type": "string", "description": "Optional Timeline block UUID (defaults to selected or sole timeline)."],
+                    "start": ["type": "number", "description": "Start time on the timeline in seconds (default: 0). Ignored when 'timestamps' is set."],
+                    "duration": ["type": "number", "description": "Span duration in seconds to sample (default: remainder of timeline). Ignored when 'timestamps' is set."],
+                    "timestamps": [
+                        "type": "array",
+                        "items": ["type": "number"],
+                        "description": "Optional explicit timeline timestamps in seconds (up to 24) to sample with exact frame seeking.",
+                    ],
+                    "frame_count": ["type": "integer", "description": "Number of evenly spaced frames to sample when 'timestamps' is omitted (default: 12, max: 24)."],
+                    "tile_width": ["type": "integer", "description": "Width of each tile in pixels (default: 320, range 120..640)."],
+                    "columns": ["type": "integer", "description": "Number of columns in the grid (default: 4)."],
+                    "show_layer_badges": ["type": "boolean", "description": "Draw top-right layer/GAP pills on each tile (default: true)."],
+                    "output_path": ["type": "string", "description": "Optional destination path for the JPEG (defaults to ~/Library/Application Support/Cutboard/Previews/)."],
+                ],
+            ],
+        ],
+        [
+            "name": "inspect_cuts",
+            "description": "Render a side-by-side [OUT | IN] cut-point inspection JPEG showing the exact last frame before and first frame after every visible transition on the composed timeline (including transitions to/from black gaps).",
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "timeline_id": ["type": "string", "description": "Optional Timeline block UUID (defaults to selected or sole timeline)."],
+                    "start": ["type": "number", "description": "Optional start time in seconds to filter cuts."],
+                    "duration": ["type": "number", "description": "Optional span in seconds starting at 'start' (or 0) to filter cuts."],
+                    "offset": ["type": "integer", "description": "0-based pagination offset into the filtered cuts list (default: 0)."],
+                    "max_cuts": ["type": "integer", "description": "Maximum number of cut pairs to render per call (default: 12, max: 24)."],
+                    "tile_width": ["type": "integer", "description": "Width of each OUT or IN half-tile in pixels (default: 280, range 120..640)."],
+                    "pairs_per_row": ["type": "integer", "description": "Number of [OUT | IN] pairs per row (default: 2, range 1..3)."],
+                    "output_path": ["type": "string", "description": "Optional destination path for the JPEG (defaults to ~/Library/Application Support/Cutboard/Previews/)."],
+                ],
+            ],
+        ],
     ]
 }
 

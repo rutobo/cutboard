@@ -39,12 +39,12 @@ The spatial canvas remains the core foundation — it is Cutboard's biggest adva
 
 ---
 
-## Phase 3 — AI Self-Review Loop (Pre-Handoff QA)
+## Phase 3 — AI Self-Review Loop (Pre-Handoff QA) ✅
 *Goal: the agent catches and fixes technical assembly mistakes before handing the canvas to the human.*
 
-- **Timeline diagnostics (`validate_timeline`):** automated checks for accidental 1–2 frame gaps, tiny leftover slivers (< 0.3s), unintended overlaps, and mid-word speech cuts based on transcripts.
-- **Assembled timeline vision (`render_timeline_sheet`):** render a contact sheet of the *composed `Timeline`* (respecting all stacked layers), not just individual source files.
-- **Cut inspection (`inspect_cuts`):** render a contact sheet of frame pairs (`last frame before cut | first frame after cut`) for every edit point on a timeline — fast verification of jump cuts and visual glitches.
+- [x] **Timeline diagnostics (`validate_timeline`):** automated checks for accidental 1–4 frame flash gaps, uncovered black video gaps (including leading gaps), tiny leftover slivers (< 0.3s), unintended same-layer overlaps, pre-origin clips, and mid-word / mid-segment speech cuts with suggested trim times based on cached transcripts.
+- [x] **Assembled timeline vision (`render_timeline_sheet`):** render a contact sheet of the *composed `Timeline`* via `SequenceBuilder` (respecting all stacked layers, orientation, and letterboxing) with `start`/`duration`/`timestamps`, layer badges (`L0`, `L+1`, `GAP`), and explicit black-gap fallback tiles.
+- [x] **Cut inspection (`inspect_cuts`):** render a contact sheet of side-by-side frame pairs (`last frame before cut | first frame after cut`) with amber dividers, layer tags, and gap indicators for every visible edit point on a timeline, supporting time-window filtering and pagination (`offset`/`max_cuts`).
 
 ---
 

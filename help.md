@@ -179,7 +179,7 @@ AI agents do not need to compute pixel coordinates (`1 second = 16 world units`)
 - **Layers `+1`, `+2`, …:** stacked flush above Layer `0` (higher layers visually override lower layers in preview and export — ideal for B-roll and overlays).
 - **Layers `-1`, `-2`, …:** stacked flush below Layer `0` (ideal for music beds, SFX, and detached dialogue; all attached audio mixes together).
 
-### Available MCP Tools (38)
+### Available MCP Tools (41)
 
 | Category | Tools |
 |---|---|
@@ -191,6 +191,7 @@ AI agents do not need to compute pixel coordinates (`1 second = 16 world units`)
 | **Transactional Undo** | `begin_transaction`, `commit_transaction`, `rollback_transaction`, `batch` (atomic rollback on error by default), `undo`, `redo` |
 | **Project Checkpoints** | `save_project`, `open_project` |
 | **Vision, Speech & Media Analysis** | `render_contact_sheet` (full overview, zoomed `start`/`duration` window, or frame-exact `timestamps` in `source`/`clip` space), `transcribe_clip` (with `word_timestamps` saved in project), `get_transcript` (read cached per-clip, per-timeline, or canvas-wide transcript index), `search_transcript` (text/regex search returning word-level & timeline timestamps), `analyze_audio` (native speech/silence intervals, dBFS stats, envelope, beats/BPM), `detect_scenes` (native shot boundaries + black/blur/shake defect detection), `list_whisper_models`, `download_whisper_model` |
+| **Pre-Handoff QA & Timeline Vision** | `validate_timeline` (automated checks for flash gaps, black gaps, sliver clips, same-layer overlaps, pre-origin clips, and mid-word speech cuts), `render_timeline_sheet` (composed multi-layer timeline contact sheet with layer/gap badges), `inspect_cuts` (side-by-side `OUT \| IN` frame-pair contact sheet for every visible cut with pagination) |
 | **Settings & Export** | `set_project_settings`, `export_timeline` |
 
 ## Copy & Paste
