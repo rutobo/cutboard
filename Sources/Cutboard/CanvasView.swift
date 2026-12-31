@@ -300,10 +300,14 @@ final class CanvasView: NSView {
         miniPlayer.onTime = { [weak self] time, duration in
             guard let self else { return }
             // During playback, time is composition time: find the topmost clip at this moment and its local time.
-            if miniPlayer.isPlaying, let (item, local) = locate(compositionTime: time) {
-                playhead = (item.id, local)
-                updatePlayheadLines()
-                refreshActiveSubtitle(item: item, localTime: local)
+            if miniPlayer.isPlaying {
+                if let (item, local) = locate(compositionTime: time) {
+                    playhead = (item.id, local)
+                    updatePlayheadLines()
+                    refreshActiveSubtitle(item: item, localTime: local)
+                } else {
+                    clearActiveSubtitle()
+                }
             } else {
                 refreshActiveSubtitle()
             }
@@ -1712,16 +1716,31 @@ final class CanvasView: NSView {
     private func clearPlayhead() {
         stopPlayback()
         playhead = nil
-        refreshActiveSubtitle(item: nil, localTime: 0)
+        clearActiveSubtitle()
         updatePlayheadLines()
+    }
+
+    private func clearActiveSubtitle() {
+        miniPlayer.setSubtitle(nil)
+        previewPanel?.setSubtitle(nil)
+        fullscreenWindow?.setSubtitle(nil)
+    }
+
+    private func subtitleScope(for clip: CanvasItem) -> [CanvasItem] {
+        if !playingChain.isEmpty && playingChain.contains(where: { $0 === clip }) {
+            return playingChain
+        }
+        ensureAttachedCache()
+        if let attached = cachedAttachedByTimeline.values.first(where: { $0.contains(where: { $0 === clip }) }) {
+            return attached
+        }
+        return component(of: clip)
     }
 
     /// Update subtitle text on the video viewport and floating preview.
     private func refreshActiveSubtitle(item explicitItem: CanvasItem? = nil, localTime explicitLocal: Double? = nil) {
         guard ProjectSettings.shared.showSubtitles else {
-            miniPlayer.setSubtitle(nil)
-            previewPanel?.setSubtitle(nil)
-            fullscreenWindow?.setSubtitle(nil)
+            clearActiveSubtitle()
             return
         }
         let target: (CanvasItem, Double)?
@@ -1736,11 +1755,23 @@ final class CanvasView: NSView {
         var text: String? = nil
         if let (clip, local) = target {
             text = clip.subtitleText(atClipTime: local)
-            // If the top clip (e.g., B-roll) has no subtitles, look for subtitles on clips at the same X time.
+            // If the top clip (e.g., B-roll) has no subtitles, look for subtitles on clips in the same scope at the same X time.
             if text == nil {
                 let worldX = clip.frame.minX + Timeline.width(forSeconds: local)
-                for other in items where other !== clip && other.state == .ready && !other.subtitles.isEmpty
-                    && other.frame.minX <= worldX + 0.01 && worldX <= other.frame.maxX + 0.01 {
+                let candidates = subtitleScope(for: clip)
+                    .filter { other in
+                        other !== clip && other.state == .ready && !other.subtitles.isEmpty
+                            && other.frame.minX <= worldX + 0.01 && worldX <= other.frame.maxX + 0.01
+                    }
+                    .sorted { a, b in
+                        let aAudible = a.audibleRange != nil || a.isAudio
+                        let bAudible = b.audibleRange != nil || b.isAudio
+                        if aAudible != bAudible { return aAudible }
+                        if a.frame.minY != b.frame.minY { return a.frame.minY < b.frame.minY }
+                        if a.frame.minX != b.frame.minX { return a.frame.minX < b.frame.minX }
+                        return a.id.uuidString < b.id.uuidString
+                    }
+                for other in candidates {
                     let otherLocal = Double((worldX - other.frame.minX) / Timeline.secondWidth)
                     if let found = other.subtitleText(atClipTime: otherLocal) {
                         text = found
