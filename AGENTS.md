@@ -7,6 +7,10 @@
 - **Everything else can evolve.** Any other mechanics, UI elements, clip/cut models, and MCP tools may and should be reconsidered whenever real editing workflows and AI effectiveness require it.
 - The active AI-first development plan is maintained in `ROADMAP.md`.
 
+## Core Behavioral Invariants
+
+- **Strict subtitle isolation:** Subtitles shown during hover, scrubbing, or playback must belong **only** to the active clip itself (or a directly stacked/touching clip in the same connected stack/chain at the same X when a B-roll overlay sits flush on top of A-roll). Never bleed or fall back to subtitles from another timeline or from a vertically disconnected track separated by empty canvas space.
+
 ## Repository Language Rule
 
 - **English only for everything pushed to GitHub.** All tracked files — documentation (`.md`), UI strings, error messages, code comments, commit messages, and PR descriptions — must be written in English.

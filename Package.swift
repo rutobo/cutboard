@@ -29,6 +29,11 @@ let package = Package(
                     "-Xlinker", "-rpath", "-Xlinker", "@loader_path/../../../Vendor/TinyASR",
                 ])
             ]
+        ),
+        .testTarget(
+            name: "CutboardTests",
+            dependencies: ["Cutboard"],
+            path: "Tests/CutboardTests"
         )
     ]
 )

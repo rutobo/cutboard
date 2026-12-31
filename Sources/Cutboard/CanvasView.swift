@@ -484,6 +484,7 @@ final class CanvasView: NSView {
 
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
         drawDots(in: ctx, dirtyRect: dirtyRect)
+        drawTimelineBackdrops(in: ctx, dirtyRect: dirtyRect)
         // Rulers still draw even when dots are hidden: the timeline ruler is needed when zoomed far out.
         drawRulers(in: ctx, dirtyRect: dirtyRect)
     }
@@ -623,7 +624,8 @@ final class CanvasView: NSView {
                     masks[item.id] = [.layerMaxXMinYCorner, .layerMaxXMaxYCorner]
                 }
             }
-            for b in timelineBlocks where blocksMeetingClip.contains(b.id) {
+            for b in timelineBlocks where blocksMeetingClip.contains(b.id)
+                || (cachedAttachedByTimeline[b.id] ?? []).contains(where: { $0.frame.maxX > b.frame.maxX + 0.01 }) {
                 masks[b.id] = [.layerMinXMinYCorner, .layerMinXMaxYCorner]
             }
         }
@@ -641,6 +643,51 @@ final class CanvasView: NSView {
             } else {
                 block.visualTopExtension = 0
             }
+        }
+    }
+
+    /// Dark-gray track backdrop drawn behind clips attached to each `Timeline` block.
+    private func drawTimelineBackdrops(in ctx: CGContext, dirtyRect: NSRect) {
+        ensureAttachedCache()
+        let h = timelineRulerHeight
+        for block in items where block.isTimeline {
+            let x0 = block.frame.maxX
+            let clips = (cachedAttachedByTimeline[block.id] ?? []).filter { $0.frame.maxX > x0 + 0.01 }
+            guard let endX = clips.map(\.frame.maxX).max(),
+                  let clipsTop = clips.map(\.frame.minY).min(),
+                  let clipsBottom = clips.map(\.frame.maxY).max() else { continue }
+            let left = x0 * scale + offset.x
+            let right = endX * scale + offset.x
+            let rulerBottom = clipsTop * scale + offset.y - 2
+            let rulerTop = rulerBottom - h
+            let trackBottom = max(block.frame.maxY, clipsBottom) * scale + offset.y
+            let fullRect = CGRect(x: left, y: rulerTop, width: right - left, height: trackBottom - rulerTop)
+            guard fullRect.width > 0, fullRect.height > 0,
+                  fullRect.intersects(dirtyRect), fullRect.intersects(bounds) else { continue }
+
+            let drawLeft = max(fullRect.minX, dirtyRect.minX - objectCornerRadius - 4)
+            let drawRight = min(fullRect.maxX, dirtyRect.maxX + objectCornerRadius + 4)
+            guard drawRight > drawLeft else { continue }
+            let visibleRect = CGRect(x: drawLeft, y: fullRect.minY, width: drawRight - drawLeft, height: fullRect.height)
+            let roundRight = drawRight >= fullRect.maxX - 0.5
+            let mask: CACornerMask = roundRight ? [.layerMaxXMinYCorner, .layerMaxXMaxYCorner] : []
+            let cr = min(objectCornerRadius, visibleRect.height / 2, visibleRect.width / 2)
+
+            ctx.setFillColor(NSColor(calibratedWhite: 0.085, alpha: 1).cgColor)
+            ctx.addPath(roundedRectPath(visibleRect, radius: cr, mask: mask))
+            ctx.fillPath()
+
+            // Stroke right, top, and bottom so the left edge sits flush under the Timeline block.
+            let strokeRect = CGRect(
+                x: visibleRect.minX,
+                y: visibleRect.minY + 0.5,
+                width: max(0, visibleRect.width - (roundRight ? 0.5 : 0)),
+                height: max(0, visibleRect.height - 1)
+            )
+            ctx.setStrokeColor(NSColor(white: 1, alpha: 0.08).cgColor)
+            ctx.setLineWidth(1)
+            ctx.addPath(roundedRectPath(strokeRect, radius: max(0, cr - 0.5), mask: mask))
+            ctx.strokePath()
         }
     }
 
@@ -755,7 +802,7 @@ final class CanvasView: NSView {
             ctx.setLineWidth(1)
             let cr = min(objectCornerRadius, ruler.height / 2)
             let rulerMask: CACornerMask = spec.flatLeft
-                ? [.layerMaxXMinYCorner, .layerMaxXMaxYCorner]
+                ? [.layerMaxXMinYCorner]
                 : [.layerMinXMinYCorner, .layerMaxXMinYCorner, .layerMinXMaxYCorner, .layerMaxXMaxYCorner]
             ctx.addPath(roundedRectPath(ruler.insetBy(dx: 0.5, dy: 0.5), radius: cr, mask: rulerMask))
             ctx.drawPath(using: .fillStroke)
@@ -1730,11 +1777,7 @@ final class CanvasView: NSView {
         if !playingChain.isEmpty && playingChain.contains(where: { $0 === clip }) {
             return playingChain
         }
-        ensureAttachedCache()
-        if let attached = cachedAttachedByTimeline.values.first(where: { $0.contains(where: { $0 === clip }) }) {
-            return attached
-        }
-        return component(of: clip)
+        return items
     }
 
     /// Update subtitle text on the video viewport and floating preview.
@@ -1754,30 +1797,23 @@ final class CanvasView: NSView {
 
         var text: String? = nil
         if let (clip, local) = target {
-            text = clip.subtitleText(atClipTime: local)
-            // If the top clip (e.g., B-roll) has no subtitles, look for subtitles on clips in the same scope at the same X time.
-            if text == nil {
+            // Fast path when the active clip carries its own subtitle at this time.
+            if let own = clip.subtitleText(atClipTime: local) {
+                text = own
+            } else {
                 let worldX = clip.frame.minX + Timeline.width(forSeconds: local)
-                let candidates = subtitleScope(for: clip)
-                    .filter { other in
-                        other !== clip && other.state == .ready && !other.subtitles.isEmpty
+                let scope = subtitleScope(for: clip)
+                var filtered = scope.filter { other in
+                    other === clip || (
+                        other.state == .ready && !other.isTimeline && other.duration > 0
                             && other.frame.minX <= worldX + 0.01 && worldX <= other.frame.maxX + 0.01
-                    }
-                    .sorted { a, b in
-                        let aAudible = a.audibleRange != nil || a.isAudio
-                        let bAudible = b.audibleRange != nil || b.isAudio
-                        if aAudible != bAudible { return aAudible }
-                        if a.frame.minY != b.frame.minY { return a.frame.minY < b.frame.minY }
-                        if a.frame.minX != b.frame.minX { return a.frame.minX < b.frame.minX }
-                        return a.id.uuidString < b.id.uuidString
-                    }
-                for other in candidates {
-                    let otherLocal = Double((worldX - other.frame.minX) / Timeline.secondWidth)
-                    if let found = other.subtitleText(atClipTime: otherLocal) {
-                        text = found
-                        break
-                    }
+                    )
                 }
+                if !filtered.contains(where: { $0 === clip }) {
+                    filtered.append(clip)
+                }
+                let snapshots = filtered.map(SubtitleClipSnapshot.init(item:))
+                text = SubtitleResolver.resolve(activeID: clip.id, localTime: local, pool: snapshots)
             }
         }
         miniPlayer.setSubtitle(text)
