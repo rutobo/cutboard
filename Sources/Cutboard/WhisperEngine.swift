@@ -628,10 +628,12 @@ final class WhisperModelManager {
             noSpeechThreshold: 0.6
         )
 
+        try Task.checkCancellation()
         let results: [TranscriptionResult] = try await pipe.transcribe(
             audioPath: url.path,
             decodeOptions: options,
             callback: { progress in
+                if Task.isCancelled { return false }
                 let approxSec = Double(progress.windowId) * 30.0 + min(28.0, Double(progress.tokens.count) * 0.25)
                 let frac = min(0.96, max(0.15, 0.15 + 0.81 * (approxSec / max(expectedDuration, 1.0))))
                 if let reported = progressTracker.advance(to: frac, minStep: 0.01) {
@@ -640,6 +642,7 @@ final class WhisperModelManager {
                 return nil
             }
         )
+        if Task.isCancelled { throw CancellationError() }
         onProgress?(0.99)
         let detectedLang = results.first?.language ?? explicitLang ?? "unknown"
 

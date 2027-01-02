@@ -655,6 +655,7 @@ extension CanvasView {
             let oldClips = attachedClips(to: block)
             let oldIDs = Set(oldClips.map(\.id))
             for c in oldClips {
+                c.cancelFilmstrip()
                 c.layer.removeFromSuperlayer()
                 labels.removeValue(forKey: c.id)?.removeFromSuperlayer()
                 miniPlayer.detach(itemID: c.id)
@@ -977,6 +978,7 @@ extension CanvasView {
         var deletedIDs: [String] = []
         for c in toDelete where deletedIDSet.insert(c.id).inserted {
             deletedIDs.append(c.id.uuidString)
+            c.cancelFilmstrip()
             c.layer.removeFromSuperlayer()
             labels.removeValue(forKey: c.id)?.removeFromSuperlayer()
             miniPlayer.detach(itemID: c.id)

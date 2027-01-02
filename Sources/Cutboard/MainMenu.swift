@@ -47,6 +47,9 @@ enum MainMenu {
             .keyEquivalentModifierMask = []
         edit.addItem(withTitle: "Select All", action: #selector(CanvasView.selectAll(_:)), keyEquivalent: "a")
         edit.addItem(.separator())
+        edit.addItem(withTitle: "Trim Edit Mode", action: #selector(CanvasView.toggleTrimEditMode(_:)), keyEquivalent: "")
+        edit.addItem(withTitle: "Trim Start to Playhead", action: #selector(CanvasView.trimStartToPlayhead(_:)), keyEquivalent: "")
+        edit.addItem(withTitle: "Trim End to Playhead", action: #selector(CanvasView.trimEndToPlayhead(_:)), keyEquivalent: "")
         edit.addItem(withTitle: "Detach Audio", action: #selector(CanvasView.detachAudio(_:)), keyEquivalent: "")
         edit.addItem(withTitle: "Merge Video and Audio", action: #selector(CanvasView.mergeAudio(_:)), keyEquivalent: "")
         edit.addItem(.separator())

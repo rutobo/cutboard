@@ -68,6 +68,7 @@ struct CutboardProjectFile: Codable {
         var audioGainDB: Double?
         var audioFadeInSeconds: Double?
         var audioFadeOutSeconds: Double?
+        var trackLayer: Int?
     }
 
     struct Group: Codable {

@@ -366,7 +366,7 @@ final class CanvasItem {
             thumbs = donor.thumbs
             thumbOrder = donor.thumbOrder
         }
-        subtitles = donor.subtitles
+        subtitles = (audioMode == .mute) ? [] : donor.subtitles
         markers = sourceFromPath ? [] : donor.markers
         note = sourceFromPath ? nil : donor.note
         audioGainDB = sourceFromPath ? 0.0 : donor.audioGainDB

@@ -60,6 +60,23 @@ enum AudioAnalyzer {
         let envelope: [EnvelopePoint]?
     }
 
+    private final class CancellationFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cancelled = false
+
+        var isCancelled: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return cancelled
+        }
+
+        func cancel() {
+            lock.lock()
+            cancelled = true
+            lock.unlock()
+        }
+    }
+
     private struct ReaderInputs: @unchecked Sendable {
         let asset: AVURLAsset
         let audioTrack: AVAssetTrack
@@ -135,21 +152,29 @@ enum AudioAnalyzer {
         normalized.minSpeechDuration = min(max(options.minSpeechDuration, 0.02), 30.0)
         normalized.windowMs = min(max(options.windowMs, 10.0), 500.0)
 
+        try Task.checkCancellation()
         let inputs = ReaderInputs(asset: asset, audioTrack: audioTrack)
-        return try await withCheckedThrowingContinuation { continuation in
-            workQueue.async {
-                do {
-                    let result = try analyzeSync(
-                        inputs: inputs,
-                        clampedStart: clampedStart,
-                        span: span,
-                        options: normalized
-                    )
-                    continuation.resume(returning: result)
-                } catch {
-                    continuation.resume(throwing: error)
+        let cancelFlag = CancellationFlag()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                workQueue.async {
+                    do {
+                        if cancelFlag.isCancelled { throw CancellationError() }
+                        let result = try analyzeSync(
+                            inputs: inputs,
+                            clampedStart: clampedStart,
+                            span: span,
+                            options: normalized,
+                            cancelFlag: cancelFlag
+                        )
+                        continuation.resume(returning: result)
+                    } catch {
+                        continuation.resume(throwing: error)
+                    }
                 }
             }
+        } onCancel: {
+            cancelFlag.cancel()
         }
     }
 
@@ -159,7 +184,8 @@ enum AudioAnalyzer {
         inputs: ReaderInputs,
         clampedStart: Double,
         span: Double,
-        options: Options
+        options: Options,
+        cancelFlag: CancellationFlag
     ) throws -> Output {
         let sampleRate = 16_000.0
         let reader: AVAssetReader
@@ -270,6 +296,10 @@ enum AudioAnalyzer {
         }
 
         while let sampleBuffer = output.copyNextSampleBuffer() {
+            if cancelFlag.isCancelled {
+                reader.cancelReading()
+                throw CancellationError()
+            }
             autoreleasepool {
                 guard let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { return }
                 let byteLen = CMBlockBufferGetDataLength(blockBuffer)
@@ -321,6 +351,11 @@ enum AudioAnalyzer {
                     }
                 }
             }
+        }
+
+        if cancelFlag.isCancelled {
+            reader.cancelReading()
+            throw CancellationError()
         }
 
         if reader.status == .failed {

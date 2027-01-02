@@ -61,7 +61,10 @@ enum SubtitleResolver {
             return nil
         }
 
-        if let own = active.subtitleText(atClipTime: localTime) {
+        let activeUnmuted = active.audioGainDB > muteThresholdDB
+        let activeAudible = activeUnmuted && (active.hasAudibleRange || active.isAudio)
+
+        if activeAudible, let own = active.subtitleText(atClipTime: localTime) {
             return own
         }
 
@@ -89,6 +92,12 @@ enum SubtitleResolver {
                     stack.append(candidate)
                 }
             }
+        }
+
+        if activeUnmuted,
+           !stack.contains(where: { !$0.subtitles.isEmpty && $0.audioGainDB > muteThresholdDB && ($0.hasAudibleRange || $0.isAudio) }),
+           let own = active.subtitleText(atClipTime: localTime) {
+            return own
         }
 
         let candidates = stack

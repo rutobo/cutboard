@@ -42,7 +42,17 @@ final class WaveformCache {
         return q
     }()
 
-    func peaks(for url: URL) -> [Float]? { peaks[url] }
+    func peaks(for url: URL) -> [Float]? { peaks[url.standardizedFileURL] }
+
+    func clearMemoryCache() {
+        peaks.removeAll()
+    }
+
+    func invalidate(urls: [URL]) {
+        for url in urls {
+            peaks.removeValue(forKey: url.standardizedFileURL)
+        }
+    }
 
     func cancelPending() {
         generation &+= 1
@@ -52,21 +62,22 @@ final class WaveformCache {
 
     /// Compute peaks (if not yet cached) and invoke `done` when ready.
     func request(_ url: URL, then done: @escaping () -> Void) {
-        if peaks[url] != nil { done(); return }
-        if waiting[url] != nil { waiting[url]?.append(done); return }
-        waiting[url] = [done]
+        let key = url.standardizedFileURL
+        if peaks[key] != nil { done(); return }
+        if waiting[key] != nil { waiting[key]?.append(done); return }
+        waiting[key] = [done]
         let gen = generation
         let op = BlockOperation()
         op.addExecutionBlock { [weak self, weak op] in
             if op?.isCancelled ?? true { return }
             let result: [Float]?
-            if let cached = MediaCache.shared.loadWaveform(for: url) {
+            if let cached = MediaCache.shared.loadWaveform(for: key) {
                 result = cached
             } else {
-                let computed = WaveformCache.computeSync(url, isCancelled: { op?.isCancelled ?? true })
+                let computed = WaveformCache.computeSync(key, isCancelled: { op?.isCancelled ?? true })
                 if op?.isCancelled ?? true { return }
                 if let computed {
-                    MediaCache.shared.saveWaveform(computed, for: url)
+                    MediaCache.shared.saveWaveform(computed, for: key)
                 }
                 result = computed
             }
@@ -74,8 +85,8 @@ final class WaveformCache {
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     guard let self, self.generation == gen else { return }
-                    self.peaks[url] = result ?? []
-                    let callbacks = self.waiting.removeValue(forKey: url) ?? []
+                    self.peaks[key] = result ?? []
+                    let callbacks = self.waiting.removeValue(forKey: key) ?? []
                     callbacks.forEach { $0() }
                 }
             }

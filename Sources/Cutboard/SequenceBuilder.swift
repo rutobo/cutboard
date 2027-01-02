@@ -128,13 +128,40 @@ enum SequenceBuilder {
 
             var audioEnd: Int64 = 0
 
+            func loadVideoTrack(for asset: AVURLAsset) async -> (AVAssetTrack, CGSize, CGAffineTransform)? {
+                if Task.isCancelled { return nil }
+                if let track = try? await asset.loadTracks(withMediaType: .video).first,
+                   let (natural, transform) = try? await track.load(.naturalSize, .preferredTransform) {
+                    return (track, natural, transform)
+                }
+                if Task.isCancelled { return nil }
+                let fallback = AVURLAsset(url: asset.url)
+                if let track = try? await fallback.loadTracks(withMediaType: .video).first,
+                   let (natural, transform) = try? await track.load(.naturalSize, .preferredTransform) {
+                    return (track, natural, transform)
+                }
+                return nil
+            }
+
+            func loadAudioTrack(for asset: AVURLAsset, url: URL) async -> AVAssetTrack? {
+                if Task.isCancelled { return nil }
+                if let track = try? await asset.loadTracks(withMediaType: .audio).first {
+                    return track
+                }
+                if Task.isCancelled { return nil }
+                let fallback = AVURLAsset(url: url)
+                if let track = try? await fallback.loadTracks(withMediaType: .audio).first {
+                    return track
+                }
+                return nil
+            }
+
             for spec in specs {
                 if Task.isCancelled { return nil }
 
                 // Video track — video clips only.
                 if spec.kind == .video,
-                   let source = try? await spec.asset.loadTracks(withMediaType: .video).first,
-                   let (natural, transform) = try? await source.load(.naturalSize, .preferredTransform) {
+                   let (source, natural, transform) = await loadVideoTrack(for: spec.asset) {
                     if Task.isCancelled { return nil }
                     // Trim clips starting before composition time 0 (or left of the Timeline block on export).
                     var startSec = spec.start, head = 0.0, length = spec.duration
@@ -161,7 +188,7 @@ enum SequenceBuilder {
                 // Overlapping clips go onto separate audio tracks and mix together;
                 // sequential clips reuse a single track.
                 if let link = spec.audio, let audible = spec.audibleRange,
-                   let source = try? await link.asset.loadTracks(withMediaType: .audio).first {
+                   let source = await loadAudioTrack(for: link.asset, url: link.url) {
                     if Task.isCancelled { return nil }
                     var startSec = spec.start + audible.lowerBound
                     var from = link.zero + audible.lowerBound
@@ -286,8 +313,11 @@ enum SequenceBuilder {
                 )
             }
 
-            // Sequence frame size = first clip's oriented frame size.
-            let renderSize = CGSize(width: abs(first.orientedRect.width), height: abs(first.orientedRect.height))
+            // Sequence frame size = first clip's oriented frame size, rounded to even pixels >= 2 for H.264 export.
+            let renderSize = CGSize(
+                width: CGFloat(max(2, Int(abs(first.orientedRect.width).rounded()) & ~1)),
+                height: CGFloat(max(2, Int(abs(first.orientedRect.height).rounded()) & ~1))
+            )
 
             // Interval boundaries: all clip starts and ends. Coalesce near-identical edges (<=2 ticks)
             // so no black gaps appear between abutting clips.

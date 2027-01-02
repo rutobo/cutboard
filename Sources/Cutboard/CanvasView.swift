@@ -41,7 +41,6 @@ final class CanvasView: NSView {
     private var aiBadgeHideTask: Task<Void, Never>?
     private var activeMCPTools: [String] = []
     private var lastAIStatusText: String?
-    var mcpTopLevelDepth: Int = 0
     private let zoomBadge = CATextLayer()
     private let hintLayer = CATextLayer()
     private let dropHighlight = CALayer()
@@ -68,7 +67,7 @@ final class CanvasView: NSView {
     private var playingOriginX: CGFloat = 0
     private var playbackTask: Task<Void, Never>?
     private var warmSequenceTask: Task<Void, Never>?
-    private var projectEpoch: UInt64 = 0
+    var projectEpoch: UInt64 = 0
     private var activeUITranscriptionTasks: [UUID: Task<Void, Never>] = [:]
 
     // MARK: Viewport & topology cache
@@ -91,7 +90,7 @@ final class CanvasView: NSView {
         init(_ handles: [AnyObject]) { self.handles = handles }
     }
 
-    private func releaseAVHandlesOffMain(_ handles: [AnyObject]) {
+    func releaseAVHandlesOffMain(_ handles: [AnyObject]) {
         guard !handles.isEmpty else { return }
         let box = UncheckedAVBox(handles)
         DispatchQueue.global(qos: .utility).async {
@@ -138,6 +137,8 @@ final class CanvasView: NSView {
         case resize(itemID: UUID, edge: Edge)
         /// Trimming from the left/right edge (as in classic NLEs).
         case trim(TrimState)
+        /// Slipping a clip's source in/out window in Trim Edit Mode (W).
+        case slip(SlipState)
         /// Selection marquee starting at `start` (screen); `base` is what was selected before (Shift).
         /// `limit` restricts selection to these clips (marquee inside an open group).
         case marquee(start: CGPoint, base: Set<UUID>, limit: Set<UUID>?)
@@ -247,6 +248,15 @@ final class CanvasView: NSView {
         let prevLimit: CGFloat
         let nextLimit: CGFloat
     }
+    private struct SlipState {
+        let itemID: UUID
+        let startWorldX: CGFloat
+        let initialSourceStart: Double
+        let duration: Double
+        let minX: CGFloat
+    }
+    private(set) var isTrimEditMode = false
+    var onTrimEditModeChange: ((Bool) -> Void)?
     /// Clip edge under the cursor — can be dragged to adjust height.
     private var hoveredEdge: (id: UUID, edge: Edge)?
     /// How close to an edge (in screen points) resizing/trimming activates.
@@ -473,6 +483,7 @@ final class CanvasView: NSView {
         selectionOutline.contentsScale = s
         hoverOutline.contentsScale = s
         miniPlayer.setContentsScale(s)
+        noAnimation { refreshOverlay(cameraOnly: true, scaleChanged: false) }
     }
 
     /// Dot grid acts as a time scale: adjacent dots are spaced exactly one second apart
@@ -525,6 +536,7 @@ final class CanvasView: NSView {
         case .move(_, let origins, _): ids.formUnion(origins.keys)
         case .resize(let id, _): ids.insert(id)
         case .trim(let st): ids.insert(st.itemID)
+        case .slip(let st): ids.insert(st.itemID)
         default: break
         }
         return ids
@@ -1320,13 +1332,23 @@ final class CanvasView: NSView {
     private func updateOutlines() {
         needsDisplay = true // clip ruler depends on which clip is hovered
         let visibleBounds = bounds.insetBy(dx: -40, dy: -40)
+
+        let trimTargetID: UUID? = {
+            guard isTrimEditMode else { return nil }
+            if case .slip(let st) = drag { return st.itemID }
+            if let id = hoveredID, let item = item(with: id), item.state == .ready, !isLocked(item) {
+                return id
+            }
+            return nil
+        }()
+
         noAnimation {
             let sel = CGMutablePath()
             if !selection.isEmpty {
                 let inSelectedGroups: Set<UUID> = groups.isEmpty ? [] : groups
                     .filter { $0.id != editingGroupID && $0.members.isSubset(of: selection) }
                     .reduce(into: Set<UUID>()) { $0.formUnion($1.members) }
-                for item in items where selection.contains(item.id) && !inSelectedGroups.contains(item.id) {
+                for item in items where selection.contains(item.id) && !inSelectedGroups.contains(item.id) && item.id != trimTargetID {
                     let r = toScreen(item.visualFrame).insetBy(dx: -0.75, dy: -0.75)
                     guard r.intersects(visibleBounds) else { continue }
                     let cr = min(objectCornerRadius + 0.75, r.width / 2, r.height / 2)
@@ -1346,17 +1368,32 @@ final class CanvasView: NSView {
             }
             aiHighlightOutline.path = aiPath
 
-            if let id = hoveredID, !selection.contains(id), let item = item(with: id) {
-                let r = toScreen(item.visualFrame).insetBy(dx: -0.75, dy: -0.75)
+            if let id = trimTargetID, let item = item(with: id) {
+                hoverOutline.strokeColor = NSColor(calibratedRed: 1.0, green: 0.25, blue: 0.20, alpha: 0.95).cgColor
+                hoverOutline.lineWidth = 2.0
+                let r = toScreen(item.visualFrame).insetBy(dx: -1.0, dy: -1.0)
                 if r.intersects(visibleBounds) {
-                    let cr = min(objectCornerRadius + 0.75, r.width / 2, r.height / 2)
+                    let cr = min(objectCornerRadius + 1.0, r.width / 2, r.height / 2)
                     hoverOutline.path = roundedRectPath(r, radius: cr, mask: cornerMask(for: item))
                     hoverOutline.isHidden = false
                 } else {
                     hoverOutline.isHidden = true
                 }
             } else {
-                hoverOutline.isHidden = true
+                hoverOutline.strokeColor = accent.withAlphaComponent(0.8).cgColor
+                hoverOutline.lineWidth = 1.5
+                if let id = hoveredID, !selection.contains(id), let item = item(with: id) {
+                    let r = toScreen(item.visualFrame).insetBy(dx: -0.75, dy: -0.75)
+                    if r.intersects(visibleBounds) {
+                        let cr = min(objectCornerRadius + 0.75, r.width / 2, r.height / 2)
+                        hoverOutline.path = roundedRectPath(r, radius: cr, mask: cornerMask(for: item))
+                        hoverOutline.isHidden = false
+                    } else {
+                        hoverOutline.isHidden = true
+                    }
+                } else {
+                    hoverOutline.isHidden = true
+                }
             }
         }
         updatePlayheadLines()
@@ -1506,6 +1543,143 @@ final class CanvasView: NSView {
         updateHover()
     }
 
+    /// Ripple trim start of the clip at the playhead (`Q`): removes left of playhead and closes the gap.
+    @objc func trimStartToPlayhead(_ sender: Any?) {
+        rippleTrimToPlayhead(trimStart: true)
+    }
+
+    /// Ripple trim end of the clip at the playhead (`E`): removes right of playhead and closes the gap.
+    @objc func trimEndToPlayhead(_ sender: Any?) {
+        rippleTrimToPlayhead(trimStart: false)
+    }
+
+    private func rippleTrimToPlayhead(trimStart: Bool) {
+        guard let ph = playhead,
+              let item = self.item(with: ph.itemID),
+              item.state == .ready,
+              !item.isTimeline,
+              !isLocked(item) else { return }
+
+        let rate = ProjectSettings.shared.frameRate
+        let oneFrame = 1.0 / rate.fps
+        let t = rate.quantize(min(max(ph.time, 0), item.duration))
+
+        let removedSeconds: Double
+        let newDuration: Double
+        if trimStart {
+            removedSeconds = t
+            newDuration = item.duration - t
+        } else {
+            removedSeconds = item.duration - t
+            newDuration = t
+        }
+        guard removedSeconds >= oneFrame - 1e-6 && newDuration >= oneFrame - 1e-6 else {
+            NSSound.beep()
+            return
+        }
+
+        stopPlayback()
+        miniPlayer.detach(itemID: item.id)
+        let undoState = snapshot()
+        let oldMaxX = item.frame.maxX
+        let playheadX = item.frame.minX + CGFloat(t) * Timeline.secondWidth
+        let removedWidth = CGFloat(removedSeconds) * Timeline.secondWidth
+
+        var downstream: [CanvasItem] = []
+        let minFloorX: CGFloat
+        let stationary: [CanvasItem]
+
+        if let block = ownerTimeline(of: item) {
+            let attached = attachedClips(to: block)
+            let itemLayer = inferLayer(of: item, on: block)
+            if itemLayer == 0 {
+                downstream = attached.filter { clip in
+                    guard clip !== item else { return false }
+                    if inferLayer(of: clip, on: block) == 0 {
+                        return clip.frame.minX >= oldMaxX - 0.08
+                    } else {
+                        return clip.frame.minX >= playheadX - 0.08
+                    }
+                }
+            } else {
+                downstream = attached.filter { $0 !== item && inferLayer(of: $0, on: block) == itemLayer && $0.frame.minX >= oldMaxX - 0.08 }
+            }
+            minFloorX = block.frame.maxX
+            stationary = attached.filter { c in c !== item && !downstream.contains(where: { $0 === c }) }
+        } else {
+            let candidates = items
+                .filter {
+                    $0 !== item &&
+                    !$0.isTimeline &&
+                    $0.state == .ready &&
+                    $0.frame.minY < item.frame.maxY - 0.5 &&
+                    $0.frame.maxY > item.frame.minY + 0.5 &&
+                    ownerTimeline(of: $0) == nil &&
+                    $0.frame.minX >= oldMaxX - 0.5
+                }
+                .sorted { $0.frame.minX < $1.frame.minX }
+            var cursorX = oldMaxX
+            for clip in candidates {
+                if abs(clip.frame.minX - cursorX) <= 0.5 {
+                    downstream.append(clip)
+                    cursorX = clip.frame.maxX
+                } else {
+                    break
+                }
+            }
+            minFloorX = -.greatestFiniteMagnitude
+            stationary = []
+        }
+
+        if trimStart {
+            item.trim(sourceStart: item.sourceStart + removedSeconds, duration: newDuration, minX: item.frame.minX)
+        } else {
+            item.trim(sourceStart: item.sourceStart, duration: newDuration, minX: item.frame.minX)
+        }
+
+        var processed: [CanvasItem] = [item] + stationary
+        let sortedDownstream = downstream.sorted {
+            if abs($0.frame.minX - $1.frame.minX) > 0.0001 { return $0.frame.minX < $1.frame.minX }
+            return $0.frame.minY < $1.frame.minY
+        }
+        for clip in sortedDownstream {
+            let prevRowMaxX = processed
+                .filter { $0.frame.minY < clip.frame.maxY - 0.5 && $0.frame.maxY > clip.frame.minY + 0.5 && $0.frame.minX < clip.frame.minX }
+                .map(\.frame.maxX)
+                .max() ?? -.greatestFiniteMagnitude
+            let targetX = max(minFloorX, prevRowMaxX, clip.frame.minX - removedWidth)
+            if abs(targetX - clip.frame.origin.x) > 0.0001 {
+                clip.frame.origin.x = targetX
+            }
+            processed.append(clip)
+        }
+
+        recordUndo(undoState, name: trimStart ? "Trim Start to Playhead" : "Trim End to Playhead")
+
+        if trimStart {
+            playhead = (item.id, 0)
+        } else if let nextClip = sortedDownstream.first(where: {
+            abs($0.frame.minX - item.frame.maxX) <= 0.5 &&
+            $0.frame.minY < item.frame.maxY - 0.5 &&
+            $0.frame.maxY > item.frame.minY + 0.5
+        }) {
+            playhead = (nextClip.id, 0)
+        } else {
+            playhead = (item.id, max(0, item.duration - oneFrame))
+        }
+
+        noAnimation { updateOverlay() }
+        updateFilmstrips()
+        updatePlayheadLines()
+        if let newPH = playhead,
+           let target = self.item(with: newPH.itemID),
+           target.kind == .video || ownerTimeline(of: target) != nil || component(of: target).contains(where: { $0.kind == .video }) {
+            scrubOrWarmSequence(clip: target, at: newPH.time)
+        }
+        refreshActiveSubtitle()
+        updateHover()
+    }
+
     // MARK: - Playhead (yellow line)
 
     /// Time inside the clip at world x, snapped to project frames.
@@ -1621,13 +1795,13 @@ final class CanvasView: NSView {
         let local = max(0, Double((x0 - clip.frame.minX) / Timeline.secondWidth))
         playhead = (clip.id, local)
         updatePlayheadLines()
+        refreshActiveSubtitle(item: clip, localTime: local)
 
-        // Preview immediately shows the first timeline frame (time shown relative to timeline start).
-        // Only if preview is already open — does not open it automatically.
-        guard clip.kind == .video, isPreviewVisible, !miniPlayer.isPlaying, playbackTask == nil else { return }
-        let end = attachedClips(to: block).map(\.frame.maxX).max() ?? x0
-        miniPlayer.showFrame(item: clip, sourceTime: clip.sourceStart + local, cursor: viewCenter, bounds: bounds,
-                             displayOffset: -local, displayTotal: Double((end - x0) / Timeline.secondWidth))
+        guard !miniPlayer.isPlaying, playbackTask == nil,
+              clip.kind == .video || ownerTimeline(of: clip) != nil || component(of: clip).contains(where: { $0.kind == .video }) else {
+            return
+        }
+        scrubOrWarmSequence(clip: clip, at: local)
     }
 
     /// Track of a Timeline block from the very beginning: time 0 is the block's right edge (same as export).
@@ -1664,12 +1838,16 @@ final class CanvasView: NSView {
     private func scrubOrWarmSequence(clip: CanvasItem, at localTime: Double) {
         let clips: [CanvasItem]
         let x0: CGFloat
+        let name: String
         if let owner = ownerTimeline(of: clip) {
             x0 = owner.frame.maxX
             clips = attachedClips(to: owner).filter { $0.frame.maxX > x0 + 0.01 }
+            name = owner.name
         } else {
             clips = component(of: clip)
             x0 = clips.map { $0.frame.minX }.min() ?? clip.frame.minX
+            let first = clips.min { $0.frame.minX < $1.frame.minX } ?? clip
+            name = clips.count == 1 ? first.name : "\(first.name) + \(clips.count - 1) more"
         }
         guard !clips.isEmpty else { return }
         let rate = ProjectSettings.shared.frameRate
@@ -1682,7 +1860,8 @@ final class CanvasView: NSView {
         if let cached = cachedSequence, cached.key == key {
             warmSequenceTask?.cancel()
             warmSequenceTask = nil
-            miniPlayer.scrubSequence(cached.result.playerItem, to: compTime,
+            previewPanel?.setAspect(cached.result.aspect)
+            miniPlayer.scrubSequence(cached.result.playerItem, name: name, to: compTime,
                                      total: cached.result.total, aspect: cached.result.aspect, bounds: bounds)
             refreshActiveSubtitle(item: clip, localTime: localTime)
             return
@@ -1699,7 +1878,8 @@ final class CanvasView: NSView {
                   let ph = self.playhead, let phClip = self.item(with: ph.itemID),
                   clips.contains(where: { $0 === phClip }) else { return }
             let target = max(0, Double((phClip.frame.minX - x0) / Timeline.secondWidth) + ph.time)
-            self.miniPlayer.scrubSequence(built.playerItem, to: target,
+            self.previewPanel?.setAspect(built.aspect)
+            self.miniPlayer.scrubSequence(built.playerItem, name: name, to: target,
                                           total: built.total, aspect: built.aspect, bounds: self.bounds)
         }
     }
@@ -1781,7 +1961,7 @@ final class CanvasView: NSView {
     }
 
     /// Update subtitle text on the video viewport and floating preview.
-    private func refreshActiveSubtitle(item explicitItem: CanvasItem? = nil, localTime explicitLocal: Double? = nil) {
+    func refreshActiveSubtitle(item explicitItem: CanvasItem? = nil, localTime explicitLocal: Double? = nil) {
         guard ProjectSettings.shared.showSubtitles else {
             clearActiveSubtitle()
             return
@@ -1797,24 +1977,19 @@ final class CanvasView: NSView {
 
         var text: String? = nil
         if let (clip, local) = target {
-            // Fast path when the active clip carries its own subtitle at this time.
-            if let own = clip.subtitleText(atClipTime: local) {
-                text = own
-            } else {
-                let worldX = clip.frame.minX + Timeline.width(forSeconds: local)
-                let scope = subtitleScope(for: clip)
-                var filtered = scope.filter { other in
-                    other === clip || (
-                        other.state == .ready && !other.isTimeline && other.duration > 0
-                            && other.frame.minX <= worldX + 0.01 && worldX <= other.frame.maxX + 0.01
-                    )
-                }
-                if !filtered.contains(where: { $0 === clip }) {
-                    filtered.append(clip)
-                }
-                let snapshots = filtered.map(SubtitleClipSnapshot.init(item:))
-                text = SubtitleResolver.resolve(activeID: clip.id, localTime: local, pool: snapshots)
+            let worldX = clip.frame.minX + Timeline.width(forSeconds: local)
+            let scope = subtitleScope(for: clip)
+            var filtered = scope.filter { other in
+                other === clip || (
+                    other.state == .ready && !other.isTimeline && other.duration > 0
+                        && other.frame.minX <= worldX + 0.01 && worldX <= other.frame.maxX + 0.01
+                )
             }
+            if !filtered.contains(where: { $0 === clip }) {
+                filtered.append(clip)
+            }
+            let snapshots = filtered.map(SubtitleClipSnapshot.init(item:))
+            text = SubtitleResolver.resolve(activeID: clip.id, localTime: local, pool: snapshots)
         }
         miniPlayer.setSubtitle(text)
         previewPanel?.setSubtitle(text)
@@ -1829,8 +2004,11 @@ final class CanvasView: NSView {
 
     private func clipOnRuler(_ ruler: TimelineRuler, atWorldX x: CGFloat) -> CanvasItem? {
         let covering = ruler.clips.filter { $0.state == .ready && $0.duration > 0 && x >= $0.frame.minX && x <= $0.frame.maxX }
-        if let top = covering.min(by: { $0.frame.minY < $1.frame.minY }) {
-            return top
+        if !covering.isEmpty {
+            let pool = covering.contains { $0.kind == .video } ? covering.filter { $0.kind == .video } : covering
+            if let top = pool.min(by: { $0.frame.minY < $1.frame.minY }) {
+                return top
+            }
         }
         return ruler.clips
             .filter { $0.state == .ready && $0.duration > 0 }
@@ -1848,7 +2026,8 @@ final class CanvasView: NSView {
         playhead = (clip.id, t)
         if restartIfPlaying, miniPlayer.isPlaying || playbackTask != nil {
             startPlayback(item: clip, at: t)
-        } else if !miniPlayer.isPlaying, clip.kind == .video {
+        } else if !miniPlayer.isPlaying,
+                  clip.kind == .video || ownerTimeline(of: clip) != nil || component(of: clip).contains(where: { $0.kind == .video }) {
             scrubOrWarmSequence(clip: clip, at: t)
         }
         updatePlayheadLines()
@@ -1857,10 +2036,11 @@ final class CanvasView: NSView {
     func updateHover() {
         guard case .none = drag, let p = lastMouse, !spaceHeld,
               window?.isKeyWindow == true, bounds.contains(p) else {
-            if hoveredID != nil { hoveredID = nil; updateOutlines() }
+            if hoveredID != nil { hoveredID = nil; updateOutlines(); updateCursor() }
             hoveredEdge = nil
             miniPlayer.setHovered(false)
             miniPlayer.hide()
+            if !miniPlayer.isPlaying { refreshActiveSubtitle() }
             updatePlayheadLines()
             return
         }
@@ -1868,8 +2048,10 @@ final class CanvasView: NSView {
         // Hovering the viewport itself: show Play/Pause button and ignore clips underneath.
         if miniPlayer.hitTest(screen: p) {
             miniPlayer.setHovered(true)
-            if hoveredID != nil { hoveredID = nil; updateOutlines() }
-            if hoveredEdge != nil { hoveredEdge = nil; updateCursor() }
+            var cursorChanged = false
+            if hoveredID != nil { hoveredID = nil; updateOutlines(); cursorChanged = true }
+            if hoveredEdge != nil { hoveredEdge = nil; cursorChanged = true }
+            if cursorChanged { updateCursor() }
             updatePlayheadLines()
             return
         }
@@ -1877,8 +2059,10 @@ final class CanvasView: NSView {
 
         // Hovering the black timeline ruler — show thin yellow playhead preview line.
         if let ruler = timelineRulerHit(screen: p) {
-            if hoveredID != nil { hoveredID = nil; updateOutlines() }
-            if hoveredEdge != nil { hoveredEdge = nil; updateCursor() }
+            var cursorChanged = false
+            if hoveredID != nil { hoveredID = nil; updateOutlines(); cursorChanged = true }
+            if hoveredEdge != nil { hoveredEdge = nil; cursorChanged = true }
+            if cursorChanged { updateCursor() }
             let w = toWorld(p)
             if let clip = clipOnRuler(ruler, atWorldX: w.x) {
                 let t = clipTime(clip, worldX: min(max(w.x, clip.frame.minX), clip.frame.maxX))
@@ -1886,11 +2070,20 @@ final class CanvasView: NSView {
                     hoverLine.frame = lineRect(clip, time: t, width: 1)
                     hoverLine.isHidden = false
                 }
-                if !miniPlayer.isPlaying, playhead == nil, clip.kind == .video {
-                    let fraction = clip.duration > 0 ? min(max(t / clip.duration, 0), 1) : 0
-                    prepareDisplay(for: clip)
-                    miniPlayer.show(item: clip, fraction: fraction, cursor: p, bounds: bounds)
+                if !miniPlayer.isPlaying, playhead == nil {
+                    if clip.kind == .video {
+                        let fraction = clip.duration > 0 ? min(max(t / clip.duration, 0), 1) : 0
+                        prepareDisplay(for: clip)
+                        miniPlayer.show(item: clip, fraction: fraction, cursor: p, bounds: bounds)
+                    }
+                    if w.x >= clip.frame.minX && w.x <= clip.frame.maxX {
+                        refreshActiveSubtitle(item: clip, localTime: t)
+                    } else {
+                        clearActiveSubtitle()
+                    }
                 }
+            } else if !miniPlayer.isPlaying, playhead == nil {
+                clearActiveSubtitle()
             }
             if let ph = playhead, let item = item(with: ph.itemID) {
                 noAnimation {
@@ -1901,10 +2094,11 @@ final class CanvasView: NSView {
             return
         }
 
-        if let hit = edgeHit(screen: p) {
+        if !isTrimEditMode, let hit = edgeHit(screen: p) {
             hoveredEdge = (hit.item.id, hit.edge)
             if hoveredID != hit.item.id { hoveredID = hit.item.id; updateOutlines() }
             miniPlayer.hide()
+            if !miniPlayer.isPlaying { refreshActiveSubtitle() }
             updateCursor()
             updatePlayheadLines()
             return
@@ -1916,6 +2110,7 @@ final class CanvasView: NSView {
         if hit?.id != hoveredID {
             hoveredID = hit?.id
             updateOutlines()
+            updateCursor()
         }
         updatePlayheadLines()
         if miniPlayer.isPlaying || playhead != nil { return } // while playing or playhead is set, hover does not reset AVPlayer composition
@@ -1967,8 +2162,22 @@ final class CanvasView: NSView {
         else if spaceHeld { NSCursor.openHand.set() }
         else if case .resize = drag { NSCursor.resizeUpDown.set() }
         else if case .trim = drag { NSCursor.resizeLeftRight.set() }
+        else if case .slip = drag { NSCursor.resizeLeftRight.set() }
+        else if isTrimEditMode, let id = hoveredID, let item = item(with: id), item.state == .ready, !isLocked(item) {
+            NSCursor.resizeLeftRight.set()
+        }
         else if let e = hoveredEdge?.edge { (e.isTrim ? NSCursor.resizeLeftRight : NSCursor.resizeUpDown).set() }
         else { NSCursor.arrow.set() }
+    }
+
+    @objc func toggleTrimEditMode(_ sender: Any?) {
+        guard isIdle else { NSSound.beep(); return }
+        isTrimEditMode.toggle()
+        hoveredEdge = nil
+        onTrimEditModeChange?(isTrimEditMode)
+        updateCursor()
+        updateHover()
+        updateOutlines()
     }
 
     // MARK: - Mouse
@@ -2031,7 +2240,7 @@ final class CanvasView: NSView {
             return
         }
 
-        if let hit = edgeHit(screen: p) {
+        if !isTrimEditMode, let hit = edgeHit(screen: p) {
             if !selection.contains(hit.item.id) { selection = [hit.item.id] }
             if hit.edge.isTrim {
                 beginUndoableDrag("Trim")
@@ -2047,6 +2256,26 @@ final class CanvasView: NSView {
         }
 
         let w = toWorld(p)
+        if isTrimEditMode, groupHeaderHit(screen: p) == nil,
+           let item = hitTest(world: w), !item.isTimeline, item.state == .ready, !isLocked(item),
+           !(event.clickCount == 2 && groupOf(item.id).map({ $0.id != editingGroupID }) == true) {
+            if !selection.contains(item.id) { selection = [item.id] }
+            if playingChain.contains(where: { $0 === item }) { stopPlayback() }
+            miniPlayer.detach(itemID: item.id)
+            beginUndoableDrag("Slip Trim")
+            drag = .slip(SlipState(
+                itemID: item.id,
+                startWorldX: w.x,
+                initialSourceStart: item.sourceStart,
+                duration: item.duration,
+                minX: item.frame.minX
+            ))
+            miniPlayer.hide()
+            showSlipFrame(item, delta: 0, cursor: p)
+            updateCursor()
+            noAnimation { updateOverlay() }
+            return
+        }
         if let group = groupHeaderHit(screen: p) {
             // Group header: click selects and drags the group, double-click opens it.
             clearPlayhead()
@@ -2078,7 +2307,7 @@ final class CanvasView: NSView {
                 playhead = (item.id, t)
                 if miniPlayer.isPlaying || playbackTask != nil { // playing — continue from here
                     startPlayback(item: item, at: t)
-                } else if item.kind == .video {
+                } else if item.kind == .video || ownerTimeline(of: item) != nil || component(of: item).contains(where: { $0.kind == .video }) {
                     scrubOrWarmSequence(clip: item, at: t)
                 }
                 updatePlayheadLines()
@@ -2175,6 +2404,16 @@ final class CanvasView: NSView {
             updateTrim(item, st, toWorldX: toWorld(p).x)
             showTrimFrame(item, edge: st.edge, cursor: p)
             noAnimation { updateOverlay() }
+        case .slip(let st):
+            guard let item = item(with: st.itemID) else { break }
+            let fps = ProjectSettings.shared.frameRate.fps
+            let rawDelta = Double((toWorld(p).x - st.startWorldX) / Timeline.secondWidth)
+            let qDelta = (rawDelta * fps).rounded() / fps
+            let maxStart = max(0, item.fileDuration - st.duration)
+            let newStart = min(max(st.initialSourceStart - qDelta, 0), maxStart)
+            item.trim(sourceStart: newStart, duration: st.duration, minX: st.minX)
+            showSlipFrame(item, delta: newStart - st.initialSourceStart, cursor: p)
+            noAnimation { updateOverlay() }
         case .marquee(let start, let base, let limit):
             let rect = CGRect(x: min(start.x, p.x), y: min(start.y, p.y),
                               width: abs(p.x - start.x), height: abs(p.y - start.y))
@@ -2201,9 +2440,16 @@ final class CanvasView: NSView {
     }
 
     override func mouseUp(with event: NSEvent) {
+        var endedTrimOrSlip = false
         if case .trim(let st) = drag {
             miniPlayer.labelOverride = nil
             miniPlayer.detach(itemID: st.itemID) // next hover will reattach clip with updated bounds
+            endedTrimOrSlip = true
+        }
+        if case .slip(let st) = drag {
+            miniPlayer.labelOverride = nil
+            miniPlayer.detach(itemID: st.itemID)
+            endedTrimOrSlip = true
         }
         drag = .none
         if let pending = dragSnapshot {
@@ -2212,6 +2458,15 @@ final class CanvasView: NSView {
         }
         noAnimation { snapGuide.isHidden = true; marqueeLayer.isHidden = true }
         updateFilmstrips()
+        if endedTrimOrSlip {
+            cachedSequence = nil
+            refreshActiveSubtitle()
+            if let ph = playhead,
+               let phClip = item(with: ph.itemID),
+               phClip.kind == .video || ownerTimeline(of: phClip) != nil || component(of: phClip).contains(where: { $0.kind == .video }) {
+                scrubOrWarmSequence(clip: phClip, at: ph.time)
+            }
+        }
         lastMouse = location(event)
         updateCursor()
         updateHover()
@@ -2277,11 +2532,21 @@ final class CanvasView: NSView {
             delete(nil)
         case 17 where !flags.contains(.shift): // T — jump to Timeline block (cycles if multiple)
             jumpToNextTimeline()
+        case 12 where flags.intersection([.shift, .control, .option]).isEmpty: // Q — ripple trim start to playhead
+            if !event.isARepeat { trimStartToPlayhead(nil) }
+        case 13 where flags.intersection([.shift, .control, .option]).isEmpty: // W — toggle Trim Edit Mode
+            if !event.isARepeat { toggleTrimEditMode(nil) }
+        case 14 where flags.intersection([.shift, .control, .option]).isEmpty: // E — ripple trim end to playhead
+            if !event.isARepeat { trimEndToPlayhead(nil) }
         case 35 where flags.intersection([.shift, .control, .option]).isEmpty: // P — floating preview
             if !event.isARepeat { togglePreview(nil) }
         case 3 where flags.intersection([.shift, .control, .option]).isEmpty: // F — fullscreen preview
             if !event.isARepeat { toggleFullscreenPreview(nil) }
-        case 53: // esc: exit group editing (keeping it selected) or clear selection
+        case 53: // esc: exit Trim Edit Mode, exit group editing (keeping it selected), or clear selection
+            if isTrimEditMode {
+                toggleTrimEditMode(nil)
+                return
+            }
             if let id = editingGroupID, let g = groups.first(where: { $0.id == id }) {
                 exitGroupEditing()
                 selection = g.members
@@ -2328,12 +2593,25 @@ final class CanvasView: NSView {
     @objc func paste(_ sender: Any?) {
         let urls = videoURLs(from: NSPasteboard.general)
         guard !urls.isEmpty else { NSSound.beep(); return }
+        let fcpxml = urls.filter(isFCPXML)
+        let videos = urls.filter(isVideo)
+        let pastePoint: CGPoint
+        let afterItem: CanvasItem?
         if let item = targetItem(sender) {
-            addVideos(urls, at: CGPoint(x: item.frame.maxX, y: item.frame.midY), after: item)
+            pastePoint = CGPoint(x: item.frame.maxX, y: item.frame.midY)
+            afterItem = item
         } else if let p = ((sender as? NSMenuItem)?.representedObject as? NSValue)?.pointValue {
-            addVideos(urls, at: p)
+            pastePoint = p
+            afterItem = nil
         } else {
-            addVideos(urls, at: toWorld(viewCenter))
+            pastePoint = toWorld(viewCenter)
+            afterItem = nil
+        }
+        if !videos.isEmpty {
+            addVideos(videos, at: pastePoint, after: afterItem)
+        }
+        if !fcpxml.isEmpty {
+            importFCPXMLsInteractive(fcpxml, at: pastePoint, focusOnSuccess: true)
         }
     }
 
@@ -2473,6 +2751,9 @@ final class CanvasView: NSView {
             }
             lastAIStatusText = "AI · \(tool) (\(touchedIDs.count) \(touchedIDs.count == 1 ? "item" : "items"))"
         }
+        if activeTransaction != nil {
+            resetTransactionTimeout()
+        }
         if activeMCPTools.isEmpty {
             if activeTransaction != nil {
                 aiBadgeHideTask?.cancel()
@@ -2602,29 +2883,9 @@ final class CanvasView: NSView {
         }
         refreshActiveSubtitle(item: clip, localTime: localTime)
 
-        if clip.kind == .video, isPreviewVisible, !miniPlayer.isPlaying, playbackTask == nil {
-            if let owner = ownerTimeline(of: clip) {
-                let x0 = owner.frame.maxX
-                let end = attachedClips(to: owner).map(\.frame.maxX).max() ?? x0
-                let tlOffset = Double((clip.frame.minX - x0) / Timeline.secondWidth)
-                miniPlayer.showFrame(
-                    item: clip,
-                    sourceTime: clip.sourceStart + localTime,
-                    cursor: viewCenter,
-                    bounds: bounds,
-                    displayOffset: tlOffset - clip.sourceStart,
-                    displayTotal: Double((end - x0) / Timeline.secondWidth)
-                )
-            } else {
-                miniPlayer.showFrame(
-                    item: clip,
-                    sourceTime: clip.sourceStart + localTime,
-                    cursor: viewCenter,
-                    bounds: bounds,
-                    displayOffset: -clip.sourceStart,
-                    displayTotal: clip.duration
-                )
-            }
+        if !miniPlayer.isPlaying, playbackTask == nil,
+           clip.kind == .video || ownerTimeline(of: clip) != nil || component(of: clip).contains(where: { $0.kind == .video }) {
+            scrubOrWarmSequence(clip: clip, at: localTime)
         }
 
         let screenRect = toScreen(clip.frame)
@@ -2654,7 +2915,7 @@ final class CanvasView: NSView {
             let tlDuration = max(0, Double((maxX - x0) / Timeline.secondWidth))
 
             let sortedClips = attached
-                .filter { $0.state == .ready && !$0.subtitles.isEmpty }
+                .filter { $0.state == .ready && !$0.subtitles.isEmpty && $0.audioGainDB > SubtitleResolver.muteThresholdDB }
                 .sorted { a, b in
                     let sa = Double((a.frame.minX - x0) / Timeline.secondWidth)
                     let sb = Double((b.frame.minX - x0) / Timeline.secondWidth)
@@ -2921,7 +3182,7 @@ final class CanvasView: NSView {
     }
 
     private var renameField: NSTextField?
-    private var renamingBlock: CanvasItem?
+    var renamingBlock: CanvasItem?
 
     @objc func renameTimeline(_ sender: Any?) {
         guard let block = targetBlock(sender) else { NSSound.beep(); return }
@@ -2957,7 +3218,7 @@ final class CanvasView: NSView {
         field.frame = CGRect(x: r.minX + 6, y: r.midY - 11, width: max(r.width - 12, 80), height: 22)
     }
 
-    private func endRename(commit: Bool) {
+    func endRename(commit: Bool) {
         guard let field = renameField, let block = renamingBlock else { return }
         renameField = nil
         renamingBlock = nil
@@ -3082,6 +3343,7 @@ final class CanvasView: NSView {
         miniPlayer.detach(itemID: audio.id)
         stopPlayback()
 
+        audio.cancelFilmstrip()
         audio.layer.removeFromSuperlayer()
         labels.removeValue(forKey: audio.id)?.removeFromSuperlayer()
         items.removeAll { $0 === audio }
@@ -3161,7 +3423,14 @@ final class CanvasView: NSView {
             try? await Task.sleep(for: .seconds(timeout))
             guard let self, !Task.isCancelled,
                   let current = self.activeTransaction, current.id == txID else { return }
+            if !self.activeMCPTools.isEmpty {
+                self.resetTransactionTimeout()
+                return
+            }
             self.activeTransaction = nil
+            self.lastAIStatusText = nil
+            self.aiBadgeHideTask?.cancel()
+            self.aiBadgeHideTask = nil
             self.applySnapshot(current.initialSnapshot)
         }
         activeTransaction = tx
@@ -3604,11 +3873,39 @@ final class CanvasView: NSView {
         }
     }
 
+    func resolveTranscriptionSource(for clip: CanvasItem) -> (url: URL, start: Double?, duration: Double?, timestampShift: Double)? {
+        guard let linked = clip.audio, let range = clip.audibleRange else { return nil }
+        let dur = range.upperBound - range.lowerBound
+        guard dur > 1e-4 else { return nil }
+        let start = linked.zero + range.lowerBound
+        let timestampShift = clip.sourceStart - linked.zero
+        return (url: linked.url, start: start, duration: dur, timestampShift: timestampShift)
+    }
+
+    func shiftTranscriptSegments(_ segments: [TranscriptSegment], by shift: Double) -> [TranscriptSegment] {
+        guard abs(shift) > 1e-6 else { return segments }
+        func r3(_ v: Double) -> Double { (v * 1000).rounded() / 1000 }
+        return segments.map { seg in
+            let shiftedWords = seg.words?.map { w in
+                TranscriptWord(
+                    word: w.word,
+                    start: r3(w.start + shift),
+                    end: r3(w.end + shift),
+                    probability: w.probability
+                )
+            }
+            return TranscriptSegment(
+                start: r3(seg.start + shift),
+                end: r3(seg.end + shift),
+                text: seg.text,
+                words: shiftedWords
+            )
+        }
+    }
+
     @objc func transcribeMenuClip(_ sender: Any?) {
-        guard let clip = targetItem(sender), !clip.isTimeline, clip.state == .ready else { return }
-        let start = clip.sourceStart
-        let dur = clip.duration
-        let url = clip.url
+        guard let clip = targetItem(sender), !clip.isTimeline, clip.state == .ready,
+              let source = resolveTranscriptionSource(for: clip) else { return }
         let epoch = projectEpoch
         let taskID = UUID()
         clip.transcriptionProgress = 0.05
@@ -3617,9 +3914,9 @@ final class CanvasView: NSView {
             guard let self else { return }
             do {
                 let out = try await WhisperModelManager.shared.transcribe(
-                    url: url,
-                    start: start,
-                    duration: dur,
+                    url: source.url,
+                    start: source.start,
+                    duration: source.duration,
                     onProgress: { [weak self, weak weakClip = clip] p in
                         Task { @MainActor in
                             guard let self, self.projectEpoch == epoch else { return }
@@ -3628,8 +3925,9 @@ final class CanvasView: NSView {
                     }
                 )
                 guard !Task.isCancelled, self.projectEpoch == epoch, self.item(with: clip.id) != nil else { return }
+                let shifted = self.shiftTranscriptSegments(out.segments, by: source.timestampShift)
                 let before = self.snapshot()
-                self.applySubtitles(out.segments, to: clip, matchingURL: nil)
+                self.applySubtitles(shifted, to: clip, matchingURL: nil)
                 if before != self.snapshot() {
                     self.recordUndo(before, name: "Transcribe")
                 }
@@ -3668,13 +3966,14 @@ final class CanvasView: NSView {
 
             for (idx, clip) in clips.enumerated() {
                 guard !Task.isCancelled, self.projectEpoch == epoch else { return }
-                guard self.item(with: clip.id) != nil else { continue }
+                guard self.item(with: clip.id) != nil,
+                      let source = self.resolveTranscriptionSource(for: clip) else { continue }
                 clip.transcriptionProgress = 0.05
                 do {
                     let out = try await WhisperModelManager.shared.transcribe(
-                        url: clip.url,
-                        start: clip.sourceStart,
-                        duration: clip.duration,
+                        url: source.url,
+                        start: source.start,
+                        duration: source.duration,
                         onProgress: { [weak self, weak weakClip = clip, weak weakBlock = block] p in
                             Task { @MainActor in
                                 guard let self, self.projectEpoch == epoch else { return }
@@ -3683,8 +3982,9 @@ final class CanvasView: NSView {
                             }
                         }
                     )
-                    guard !Task.isCancelled, self.projectEpoch == epoch else { return }
-                    self.applySubtitles(out.segments, to: clip, matchingURL: nil)
+                    guard !Task.isCancelled, self.projectEpoch == epoch, self.item(with: clip.id) != nil else { return }
+                    let shifted = self.shiftTranscriptSegments(out.segments, by: source.timestampShift)
+                    self.applySubtitles(shifted, to: clip, matchingURL: nil)
                     anySucceeded = true
                     self.finishTranscriptionProgress(on: [clip], succeeded: true)
                 } catch {
@@ -3729,6 +4029,9 @@ final class CanvasView: NSView {
 
     @objc func delete(_ sender: Any?) {
         guard !selection.isEmpty else { return }
+        if let block = renamingBlock, selection.contains(block.id) {
+            endRename(commit: false)
+        }
         recordUndo(snapshot(), name: "Delete")
         for item in items where selection.contains(item.id) {
             item.cancelFilmstrip()
@@ -3778,6 +4081,8 @@ final class CanvasView: NSView {
         filmstripDebounceTask = nil
         FilmstripScheduler.shared.cancelAll()
         WaveformCache.shared.cancelPending()
+        WaveformCache.shared.clearMemoryCache()
+        MediaCache.shared.invalidateInMemoryKeys()
         lastVisibleIDs.removeAll()
         attachedWorldLayerIDs.removeAll()
         invalidateTopologyCache()
@@ -3935,7 +4240,8 @@ final class CanvasView: NSView {
                 note: (item.note?.isEmpty ?? true) ? nil : item.note,
                 audioGainDB: abs(item.audioGainDB) > 1e-4 ? item.audioGainDB : nil,
                 audioFadeInSeconds: item.audioFadeInSeconds,
-                audioFadeOutSeconds: item.audioFadeOutSeconds
+                audioFadeOutSeconds: item.audioFadeOutSeconds,
+                trackLayer: item.isTimeline ? nil : item.trackLayer
             )
         }
         let savedGroups = groups.map {
@@ -4165,45 +4471,38 @@ final class CanvasView: NSView {
 
                 if item.state == .ready {
                     readyCount += 1
-                    if let sa = s.audio {
-                        let aURL = URL(fileURLWithPath: sa.urlPath)
-                        let aStdPath = aURL.standardizedFileURL.path
-                        let audioAsset: AVURLAsset
-                        if aStdPath == stdPath {
-                            audioAsset = item.asset
-                        } else if let cachedAudioAsset = sharedAssets[aStdPath] {
-                            audioAsset = cachedAudioAsset
-                        } else {
-                            let newAsset = AVURLAsset(url: aURL, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
-                            sharedAssets[aStdPath] = newAsset
-                            audioAsset = newAsset
-                        }
-                        item.audio = LinkedAudio(
-                            asset: audioAsset,
-                            url: aURL,
-                            zero: sa.zero,
-                            rangeStart: sa.rangeStart,
-                            rangeEnd: sa.rangeEnd
-                        )
-                    } else {
-                        item.audio = nil
-                    }
-                    item.restore(sourceStart: s.sourceStart, duration: s.duration, frame: savedRect)
-                    item.audioGainDB = min(max(s.audioGainDB ?? 0.0, -60.0), 24.0)
-                    item.audioFadeInSeconds = s.audioFadeInSeconds.map { max(0.0, min($0, 10.0)) }
-                    item.audioFadeOutSeconds = s.audioFadeOutSeconds.map { max(0.0, min($0, 10.0)) }
-                    item.subtitles = s.subtitles ?? []
-                    item.markers = s.markers ?? []
-                    item.note = s.note
-                } else {
-                    item.frame = savedRect
-                    item.audioGainDB = min(max(s.audioGainDB ?? 0.0, -60.0), 24.0)
-                    item.audioFadeInSeconds = s.audioFadeInSeconds.map { max(0.0, min($0, 10.0)) }
-                    item.audioFadeOutSeconds = s.audioFadeOutSeconds.map { max(0.0, min($0, 10.0)) }
-                    item.subtitles = s.subtitles ?? []
-                    item.markers = s.markers ?? []
-                    item.note = s.note
                 }
+                if let sa = s.audio {
+                    let aURL = URL(fileURLWithPath: sa.urlPath)
+                    let aStdPath = aURL.standardizedFileURL.path
+                    let audioAsset: AVURLAsset
+                    if aStdPath == stdPath {
+                        audioAsset = item.asset
+                    } else if let cachedAudioAsset = sharedAssets[aStdPath] {
+                        audioAsset = cachedAudioAsset
+                    } else {
+                        let newAsset = AVURLAsset(url: aURL, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+                        sharedAssets[aStdPath] = newAsset
+                        audioAsset = newAsset
+                    }
+                    item.audio = LinkedAudio(
+                        asset: audioAsset,
+                        url: aURL,
+                        zero: sa.zero,
+                        rangeStart: sa.rangeStart,
+                        rangeEnd: sa.rangeEnd
+                    )
+                } else {
+                    item.audio = nil
+                }
+                item.restore(sourceStart: s.sourceStart, duration: s.duration, frame: savedRect)
+                item.audioGainDB = min(max(s.audioGainDB ?? 0.0, -60.0), 24.0)
+                item.audioFadeInSeconds = s.audioFadeInSeconds.map { max(0.0, min($0, 10.0)) }
+                item.audioFadeOutSeconds = s.audioFadeOutSeconds.map { max(0.0, min($0, 10.0)) }
+                item.subtitles = s.subtitles ?? []
+                item.markers = s.markers ?? []
+                item.note = s.note
+                item.trackLayer = s.trackLayer
 
             default:
                 continue
@@ -4329,6 +4628,8 @@ final class CanvasView: NSView {
     /// Clips are placed as tracks stacked vertically: left edge at `anchor`
     /// (start on the time scale), with grid spacing between tracks.
     private func addVideos(_ urls: [URL], at anchor: CGPoint, after previous: CanvasItem? = nil) {
+        MediaCache.shared.invalidateInMemoryKeys(for: urls)
+        WaveformCache.shared.invalidate(urls: urls)
         let h = Timeline.defaultClipHeight * 1.5, gap = Timeline.secondWidth * 5 // room for ruler, group header, and file name
         let total = CGFloat(urls.count) * h + CGFloat(urls.count - 1) * gap
         var x = Timeline.snap(anchor.x)
@@ -4499,6 +4800,14 @@ final class CanvasView: NSView {
         miniPlayer.labelOverride = "\(isLeft ? "In" : "Out") \(rate.timecode(sourceTime))"
             + " · dur. \(rate.timecode(item.duration))"
         miniPlayer.showFrame(item: item, sourceTime: sourceTime, cursor: cursor, bounds: bounds)
+    }
+
+    private func showSlipFrame(_ item: CanvasItem, delta: Double, cursor: CGPoint) {
+        guard item.kind == .video else { return }
+        let rate = ProjectSettings.shared.frameRate
+        let sign = delta > 1e-6 ? "+" : (delta < -1e-6 ? "−" : "")
+        miniPlayer.labelOverride = "Slip \(sign)\(rate.timecode(abs(delta))) · In \(rate.timecode(item.sourceStart)) – Out \(rate.timecode(item.sourceStart + item.duration))"
+        miniPlayer.showFrame(item: item, sourceTime: item.sourceStart, cursor: cursor, bounds: bounds)
     }
 
     private func beginTrim(_ item: CanvasItem, edge: Edge) -> TrimState {
@@ -4679,6 +4988,12 @@ extension CanvasView: NSMenuItemValidation {
         case #selector(toggleFullscreenPreview(_:)):
             menuItem.state = isFullscreenPreviewVisible ? .on : .off
             return true
+        case #selector(toggleTrimEditMode(_:)):
+            menuItem.state = isTrimEditMode ? .on : .off
+            return isIdle
+        case #selector(trimStartToPlayhead(_:)), #selector(trimEndToPlayhead(_:)):
+            guard isIdle, let ph = playhead, let item = item(with: ph.itemID) else { return false }
+            return item.state == .ready && !item.isTimeline && !isLocked(item)
         default: return true
         }
     }

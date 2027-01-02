@@ -47,6 +47,26 @@ final class MediaCache: @unchecked Sendable {
 
     // MARK: - Cache Key
 
+    /// Clear all in-memory file path -> cache key mappings so subsequent lookups re-stat files on disk.
+    func invalidateInMemoryKeys() {
+        keyLock.lock()
+        keyMap.removeAll()
+        keyLock.unlock()
+    }
+
+    /// Remove in-memory cache keys for specific file URLs so overwritten/re-rendered files refresh.
+    func invalidateInMemoryKeys(for urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        keyLock.lock()
+        for url in urls where url.isFileURL {
+            let stdPath = url.standardizedFileURL.path
+            if !stdPath.isEmpty {
+                keyMap.removeValue(forKey: stdPath)
+            }
+        }
+        keyLock.unlock()
+    }
+
     /// Stable content-versioned SHA-256 key derived from standardized file path, byte size, and modification time.
     /// Cached in memory per session so repeated lookups avoid redundant `stat()` syscalls.
     func cacheKey(for url: URL) -> String? {

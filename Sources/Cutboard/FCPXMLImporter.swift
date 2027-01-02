@@ -20,6 +20,9 @@ struct FCPXMLClip {
     /// Track lane: 0 = primary spine, >0 = above spine, <0 = below spine (audio/connected clips).
     let lane: Int
     let isAudioOnly: Bool
+    var audioGainDB: Double = 0
+    var isMuted: Bool = false
+    var markers: [ClipMarker] = []
 }
 
 enum FCPXMLImporter {
@@ -61,6 +64,33 @@ enum FCPXMLImporter {
         return Double(s)
     }
 
+    /// Parses FCPXML media `src` strings: `file://` URLs, unencoded `file://` URLs with spaces/Unicode,
+    /// or raw POSIX paths starting with `/`.
+    static func parseMediaURL(_ src: String) -> URL? {
+        let trimmed = src.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.hasPrefix("/") {
+            return URL(fileURLWithPath: trimmed).standardizedFileURL
+        }
+        if let url = URL(string: trimmed), url.isFileURL {
+            return url.standardizedFileURL
+        }
+        let allowed = CharacterSet.urlPathAllowed.union(CharacterSet(charactersIn: ":%"))
+        if let encoded = trimmed.addingPercentEncoding(withAllowedCharacters: allowed),
+           let url = URL(string: encoded), url.isFileURL {
+            return url.standardizedFileURL
+        }
+        if trimmed.lowercased().hasPrefix("file://localhost/") {
+            let path = String(trimmed.dropFirst("file://localhost".count))
+            return URL(fileURLWithPath: path).standardizedFileURL
+        }
+        if trimmed.lowercased().hasPrefix("file:///") {
+            let path = String(trimmed.dropFirst("file://".count))
+            return URL(fileURLWithPath: path).standardizedFileURL
+        }
+        return nil
+    }
+
     private static func closestFrameRate(frameDuration: Double) -> FrameRate? {
         guard frameDuration > 0 else { return nil }
         let fps = 1.0 / frameDuration
@@ -83,6 +113,8 @@ enum FCPXMLImporter {
             let timelineStart: Double
             let parentStart: Double
             let lane: Int
+            let clipIndex: Int?
+            let assetStart: Double
         }
 
         private let fallbackName: String
@@ -123,7 +155,7 @@ enum FCPXMLImporter {
 
             case "asset":
                 guard let id = attr["id"] else { return }
-                let srcURL = attr["src"].flatMap { URL(string: $0)?.standardizedFileURL }
+                let srcURL = attr["src"].flatMap { FCPXMLImporter.parseMediaURL($0) }
                 let info = AssetInfo(
                     id: id,
                     name: attr["name"] ?? id,
@@ -140,7 +172,7 @@ enum FCPXMLImporter {
                 if let assetID = currentAssetID,
                    var info = assets[assetID],
                    let src = attr["src"],
-                   let url = URL(string: src)?.standardizedFileURL {
+                   let url = FCPXMLImporter.parseMediaURL(src) {
                     // Prefer original-media, falling back to any representation if none is set yet.
                     if attr["kind"] == "original-media" || info.url == nil {
                         info.url = url
@@ -191,6 +223,8 @@ enum FCPXMLImporter {
                     }
                 }
 
+                var appendedClipIndex: Int? = nil
+                var assetStart: Double = 0
                 if let ref = attr["ref"], let asset = assets[ref], let url = asset.url, duration > 1e-4 {
                     let sourceStart = max(0, clipStart - asset.start)
                     let isAudioOnly = elementName == "audio" || (!asset.hasVideo && asset.hasAudio)
@@ -203,12 +237,51 @@ enum FCPXMLImporter {
                         lane: lane,
                         isAudioOnly: isAudioOnly
                     ))
+                    appendedClipIndex = clips.count - 1
+                    assetStart = asset.start
                 }
                 stack.append(StackEntry(
                     element: elementName,
                     timelineStart: timelineStart,
                     parentStart: clipStart,
-                    lane: lane
+                    lane: lane,
+                    clipIndex: appendedClipIndex,
+                    assetStart: assetStart
+                ))
+
+            case "adjust-volume":
+                guard inSpine,
+                      let clipIdx = stack.last?.clipIndex,
+                      var amountStr = attr["amount"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !amountStr.isEmpty else { return }
+                if amountStr.lowercased().hasSuffix("db") {
+                    amountStr = String(amountStr.dropLast(2)).trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                guard let db = Double(amountStr), db.isFinite else { return }
+                if db <= -60.0 {
+                    clips[clipIdx].audioGainDB = -60.0
+                    if !clips[clipIdx].isAudioOnly {
+                        clips[clipIdx].isMuted = true
+                    }
+                } else {
+                    clips[clipIdx].audioGainDB = min(max(db, -60.0), 24.0)
+                }
+
+            case "marker", "chapter-marker":
+                guard inSpine,
+                      let top = stack.last,
+                      let clipIdx = top.clipIndex,
+                      let rawStart = FCPXMLImporter.parseTime(attr["start"]) else { return }
+                let sourceTime = max(0, rawStart - top.assetStart)
+                let rawValue = (attr["value"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let label = rawValue.isEmpty ? "Marker" : rawValue
+                let rawNote = attr["note"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let note = (rawNote?.isEmpty == false) ? rawNote : nil
+                clips[clipIdx].markers.append(ClipMarker(
+                    time: sourceTime,
+                    label: label,
+                    note: note,
+                    color: "yellow"
                 ))
 
             case "gap":
@@ -230,7 +303,9 @@ enum FCPXMLImporter {
                     element: elementName,
                     timelineStart: timelineStart,
                     parentStart: gapStart,
-                    lane: 0
+                    lane: 0,
+                    clipIndex: nil,
+                    assetStart: 0
                 ))
 
             default:

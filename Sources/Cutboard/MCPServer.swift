@@ -64,7 +64,22 @@ enum MCPSocket {
         }
     }
 
-    static func timeoutSeconds(for toolName: String) -> Double {
+    static func timeoutSeconds(for toolName: String, arguments: [String: Any]? = nil) -> Double {
+        if toolName == "batch" {
+            let ops = (arguments?["operations"] as? [[String: Any]]) ?? (arguments?["steps"] as? [[String: Any]])
+            if let ops, !ops.isEmpty {
+                let total = ops.reduce(0.0) { acc, op in
+                    let childTool = (op["tool"] as? String) ?? ""
+                    return acc + baseTimeoutSeconds(for: childTool)
+                }
+                return min(600, max(120, total))
+            }
+            return 120
+        }
+        return baseTimeoutSeconds(for: toolName)
+    }
+
+    private static func baseTimeoutSeconds(for toolName: String) -> Double {
         switch toolName {
         case "transcribe_clip", "download_whisper_model", "export_timeline",
              "import_fcpxml", "analyze_audio", "detect_scenes":
@@ -140,7 +155,8 @@ enum MCPSocket {
         Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, socklen_t(MemoryLayout<Int32>.size))
 
         let toolName = payload["name"] as? String ?? ""
-        let toolTimeout = timeoutSeconds(for: toolName)
+        let toolArgs = payload["arguments"] as? [String: Any]
+        let toolTimeout = timeoutSeconds(for: toolName, arguments: toolArgs)
         setTimeouts(fd: fd, readSeconds: toolTimeout + 5, writeSeconds: 10)
 
         let connected = withUnsafePointer(to: &addr) {
@@ -997,6 +1013,7 @@ enum MCPStdioServer {
     static let protocolVersion = "2024-11-05"
 
     static func run() {
+        Darwin.signal(SIGPIPE, SIG_IGN)
         // Write responses strictly to stdout; any diagnostic output goes to stderr.
         while let line = Swift.readLine(strippingNewline: true) {
             let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1131,7 +1148,7 @@ enum MCPStdioServer {
     private static func send(_ object: [String: Any]) {
         guard var data = try? JSONSerialization.data(withJSONObject: object, options: []) else { return }
         data.append(0x0A)
-        FileHandle.standardOutput.write(data)
+        try? FileHandle.standardOutput.write(contentsOf: data)
     }
 }
 
@@ -1262,7 +1279,7 @@ final class MCPIPCServer: @unchecked Sendable {
             return
         }
         let args = req["arguments"] as? [String: Any] ?? [:]
-        let toolTimeout = MCPSocket.timeoutSeconds(for: name)
+        let toolTimeout = MCPSocket.timeoutSeconds(for: name, arguments: args)
 
         let callID = UUID()
         let startedAt = Date()

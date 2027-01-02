@@ -16,6 +16,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.mainMenu = MainMenu.build()
 
         canvas = CanvasView(frame: NSRect(x: 0, y: 0, width: 1280, height: 800))
+        canvas.onTrimEditModeChange = { [weak self] active in
+            self?.settingsAccessory.setTrimEditModeActive(active)
+        }
 
         window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1280, height: 800),
@@ -57,6 +60,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        canvas?.miniPlayer.invalidate()
+        FilmstripScheduler.shared.cancelAll()
         if let act = mcpActivity {
             ProcessInfo.processInfo.endActivity(act)
             mcpActivity = nil

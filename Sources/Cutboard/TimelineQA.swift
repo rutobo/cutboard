@@ -22,6 +22,35 @@ enum TimelineValidator {
         let duration: Double
         let hasAudibleAudio: Bool
         let subtitles: [TranscriptSegment]
+        let audioURLPath: String?
+
+        init(
+            id: UUID,
+            name: String,
+            kind: CanvasItem.Kind,
+            layer: Int,
+            order: CGFloat,
+            timelineStart: Double,
+            timelineEnd: Double,
+            sourceStart: Double,
+            duration: Double,
+            hasAudibleAudio: Bool,
+            subtitles: [TranscriptSegment],
+            audioURLPath: String? = nil
+        ) {
+            self.id = id
+            self.name = name
+            self.kind = kind
+            self.layer = layer
+            self.order = order
+            self.timelineStart = timelineStart
+            self.timelineEnd = timelineEnd
+            self.sourceStart = sourceStart
+            self.duration = duration
+            self.hasAudibleAudio = hasAudibleAudio
+            self.subtitles = subtitles
+            self.audioURLPath = audioURLPath
+        }
     }
 
     struct Options {
@@ -160,6 +189,7 @@ enum TimelineValidator {
         }
 
         // 4. Composed video coverage check (black_gap).
+        let totalDur = max(0.0, clips.map(\.timelineEnd).max() ?? 0.0)
         let videoIntervals: [(start: Double, end: Double)] = clips
             .filter { $0.kind == .video && $0.timelineEnd > eps }
             .map { (start: max(0.0, $0.timelineStart), end: $0.timelineEnd) }
@@ -216,14 +246,54 @@ enum TimelineValidator {
             }
         }
 
+        let lastVideoEnd = merged.last?.end ?? 0.0
+        if !clips.isEmpty && totalDur - lastVideoEnd > eps {
+            let gap = totalDur - lastVideoEnd
+            let severity = gap <= options.flashGapMaxSeconds + 1e-4 ? "error" : "warning"
+            let rStart = round3(lastVideoEnd)
+            let rEnd = round3(totalDur)
+            let rGap = round3(gap)
+            let payload: [String: Any] = [
+                "type": "black_gap",
+                "severity": severity,
+                "is_leading_gap": false,
+                "is_trailing_gap": true,
+                "gap_seconds": rGap,
+                "timeline_start": rStart,
+                "timeline_end": rEnd,
+                "clip_ids": [String](),
+                "message": "Trailing black video gap of \(rGap)s from \(rStart)s to \(rEnd)s after the last video clip.",
+            ]
+            records.append(IssueRecord(timelineStart: rStart, severity: severity, type: "black_gap", payload: payload))
+        }
+
         // 5. Mid-word speech cut check.
         let segMargin = 0.12
+        let audibleByLayer = Dictionary(grouping: clips.filter(\.hasAudibleAudio), by: \.layer)
+        func isContinuousThroughEdit(from clipA: ClipSnapshot, to clipB: ClipSnapshot) -> Bool {
+            guard clipA.id != clipB.id,
+                  let pathA = clipA.audioURLPath,
+                  pathA == clipB.audioURLPath else { return false }
+            let clipASourceEnd = clipA.sourceStart + clipA.duration
+            return abs(clipA.timelineEnd - clipB.timelineStart) <= eps
+                && abs(clipASourceEnd - clipB.sourceStart) <= eps
+        }
+
         for clip in clips where clip.hasAudibleAudio && !clip.subtitles.isEmpty {
+            let sameLayerAudible = audibleByLayer[clip.layer] ?? []
             let boundaries: [(name: String, sourceTime: Double, timelineTime: Double)] = [
                 ("in", clip.sourceStart, clip.timelineStart),
                 ("out", clip.sourceStart + clip.duration, clip.timelineEnd),
             ]
             for (boundaryName, bTime, tlTime) in boundaries {
+                if boundaryName == "in",
+                   sameLayerAudible.contains(where: { isContinuousThroughEdit(from: $0, to: clip) }) {
+                    continue
+                }
+                if boundaryName == "out",
+                   sameLayerAudible.contains(where: { isContinuousThroughEdit(from: clip, to: $0) }) {
+                    continue
+                }
                 for seg in clip.subtitles where seg.start < bTime && bTime < seg.end {
                     if let words = seg.words, !words.isEmpty {
                         if let w = words.first(where: {
@@ -309,7 +379,6 @@ enum TimelineValidator {
 
         let videoClipCount = clips.filter { $0.kind == .video }.count
         let audioClipCount = clips.filter { $0.kind == .audio }.count
-        let totalDur = max(0.0, clips.map(\.timelineEnd).max() ?? 0.0)
         let layersUsed = Array(Set(clips.map(\.layer))).sorted()
 
         return [

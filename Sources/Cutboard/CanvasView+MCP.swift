@@ -49,13 +49,8 @@ extension CanvasView {
     ]
 
     func handleMCPTool(name: String, args: [String: Any]) async -> Result<[String: Any], MCPError> {
-        if mcpTopLevelDepth > 0 {
-            return await dispatchMCPTool(name: name, args: args)
-        }
         let beforeSnap: Snapshot? = Self.skipBeforeSnapshotTools.contains(name) ? nil : snapshot()
         beginMCPActivity(tool: name)
-        mcpTopLevelDepth += 1
-        defer { mcpTopLevelDepth -= 1 }
 
         let result = await dispatchMCPTool(name: name, args: args)
 
@@ -197,7 +192,19 @@ extension CanvasView {
             var results: [[String: Any]] = []
             results.reserveCapacity(validated.count)
             for (i, step) in validated.enumerated() {
-                let res = await handleMCPTool(name: step.tool, args: step.arguments)
+                if Task.isCancelled {
+                    if atomic {
+                        applySnapshot(savepoint)
+                    } else if savepoint != snapshot() {
+                        if activeTransaction == nil {
+                            pushUndoSnapshot(savepoint, name: actionName)
+                        } else {
+                            activeTransaction?.opCount += 1
+                        }
+                    }
+                    return .failure(.init(message: "Batch cancelled."))
+                }
+                let res = await dispatchMCPTool(name: step.tool, args: step.arguments)
                 switch res {
                 case .success(let data):
                     results.append([
@@ -489,8 +496,12 @@ extension CanvasView {
                 urls.append(u)
             }
 
+            let epoch = projectEpoch
+            MediaCache.shared.invalidateInMemoryKeys(for: urls)
+            WaveformCache.shared.invalidate(urls: urls)
+
             if placementSpec.hasSemanticAnchor {
-                // Validate anchor before mutating canvas.
+                // Validate anchor before awaiting or mutating canvas.
                 if case .failure(let err) = resolvePlacement(
                     placementSpec,
                     itemWidth: Timeline.width(forSeconds: 10),
@@ -499,19 +510,37 @@ extension CanvasView {
                     return .failure(err)
                 }
 
-                let before = snapshot()
                 var created: [CanvasItem] = []
-                var newIDs: Set<UUID> = []
+                created.reserveCapacity(urls.count)
                 for url in urls {
                     let item = isAudioFile(url) ? CanvasItem(audioFileAt: url, origin: .zero) : CanvasItem(url: url, origin: .zero)
+                    created.append(item)
+                }
+
+                var aborted = false
+                for item in created {
+                    if Task.isCancelled || projectEpoch != epoch {
+                        aborted = true
+                        break
+                    }
+                    await item.load()
+                }
+                guard !aborted, !Task.isCancelled, projectEpoch == epoch else {
+                    var avGarbage: [AnyObject] = []
+                    for item in created {
+                        avGarbage.append(contentsOf: item.prepareForTeardown())
+                    }
+                    releaseAVHandlesOffMain(avGarbage)
+                    return .failure(.init(message: "Operation cancelled."))
+                }
+
+                let before = snapshot()
+                var newIDs: Set<UUID> = []
+                for item in created {
                     registry[item.id] = item
                     items.append(item)
-                    created.append(item)
                     newIDs.insert(item.id)
                     noAnimation { worldLayer.addSublayer(item.layer) }
-                }
-                for item in created {
-                    await item.load()
                 }
 
                 let gapW = Timeline.width(forSeconds: quantizeSeconds(placementSpec.gapSeconds, enabled: placementSpec.quantizeToFrames))
@@ -587,22 +616,40 @@ extension CanvasView {
             let x = Timeline.snap(anchorX)
             let y0 = Timeline.snap(anchorY - total / 2)
 
-            recordUndo(snapshot(), name: urls.count == 1 ? "Add Clip" : "Add Clips")
             var created: [CanvasItem] = []
-            var newIDs: Set<UUID> = []
+            created.reserveCapacity(urls.count)
             for (i, url) in urls.enumerated() {
                 let origin = CGPoint(x: x, y: y0 + CGFloat(i) * (h + gap))
                 let item = isAudioFile(url) ? CanvasItem(audioFileAt: url, origin: origin) : CanvasItem(url: url, origin: origin)
+                created.append(item)
+            }
+
+            var aborted = false
+            for item in created {
+                if Task.isCancelled || projectEpoch != epoch {
+                    aborted = true
+                    break
+                }
+                await item.load()
+            }
+            guard !aborted, !Task.isCancelled, projectEpoch == epoch else {
+                var avGarbage: [AnyObject] = []
+                for item in created {
+                    avGarbage.append(contentsOf: item.prepareForTeardown())
+                }
+                releaseAVHandlesOffMain(avGarbage)
+                return .failure(.init(message: "Operation cancelled."))
+            }
+
+            let before = snapshot()
+            var newIDs: Set<UUID> = []
+            for item in created {
                 registry[item.id] = item
                 items.append(item)
-                created.append(item)
                 newIDs.insert(item.id)
                 noAnimation { worldLayer.addSublayer(item.layer) }
             }
-            for item in created {
-                await item.load()
-                itemDidLoad(item)
-            }
+            recordUndo(before, name: urls.count == 1 ? "Add Clip" : "Add Clips")
             selection = newIDs
             noAnimation { updateOverlay() }
             updateFilmstrips()
@@ -617,9 +664,12 @@ extension CanvasView {
             guard FileManager.default.fileExists(atPath: url.path) else {
                 return .failure(.init(message: "File not found: \(path)"))
             }
+            let xArg = doubleArg(args, "x")
+            let yArg = doubleArg(args, "y")
             let anchor: CGPoint?
-            if let x = doubleArg(args, "x") {
-                anchor = CGPoint(x: x, y: doubleArg(args, "y") ?? Double(toWorld(viewCenter).y))
+            if xArg != nil || yArg != nil {
+                let center = toWorld(viewCenter)
+                anchor = CGPoint(x: xArg ?? Double(center.x), y: yArg ?? Double(center.y))
             } else {
                 anchor = nil
             }
@@ -798,8 +848,13 @@ extension CanvasView {
 
             recordUndo(snapshot(), name: "Trim")
             stopPlayback()
+            cachedSequence = nil
             miniPlayer.detach(itemID: clip.id)
             clip.trim(sourceStart: newStart, duration: newDur, minX: newMinX)
+            if let ph = playhead, ph.itemID == clip.id {
+                playhead = (clip.id, min(max(ph.time, 0), clip.duration))
+            }
+            refreshActiveSubtitle()
             noAnimation { updateOverlay() }
             updateFilmstrips()
             updateHover()
@@ -814,8 +869,29 @@ extension CanvasView {
             guard !existing.isEmpty else {
                 return .failure(.init(message: "Objects not found."))
             }
-            selection = Set(existing.map(\.id))
-            delete(nil)
+            let deletedIDSet = Set(existing.map(\.id))
+            if let block = renamingBlock, deletedIDSet.contains(block.id) {
+                endRename(commit: false)
+            }
+            recordUndo(snapshot(), name: "Delete")
+            for item in existing {
+                item.cancelFilmstrip()
+                item.layer.removeFromSuperlayer()
+                labels.removeValue(forKey: item.id)?.removeFromSuperlayer()
+                miniPlayer.detach(itemID: item.id)
+            }
+            if let ph = playhead, deletedIDSet.contains(ph.itemID) { playhead = nil }
+            if playingChain.contains(where: { deletedIDSet.contains($0.id) }) { stopPlayback() }
+            cachedSequence = nil
+            for i in groups.indices { groups[i].members.subtract(deletedIDSet) }
+            groups.removeAll { $0.members.isEmpty }
+            dropStaleEditing()
+            items.removeAll { deletedIDSet.contains($0.id) }
+            selection.subtract(deletedIDSet)
+            if let hID = hoveredID, deletedIDSet.contains(hID) { hoveredID = nil }
+            refreshActiveSubtitle()
+            noAnimation { updateOverlay() }
+            updateHover()
             return .success(["deleted_ids": existing.map { $0.id.uuidString }])
 
         case "select_items":
@@ -1028,17 +1104,23 @@ extension CanvasView {
             var targetClip: CanvasItem? = nil
             var startSec: Double? = nil
             var durSec: Double? = nil
+            var timestampShift: Double = 0
             if let idStr = args["id"] as? String, !idStr.isEmpty {
                 guard let uuid = UUID(uuidString: idStr),
                       let clip = item(with: uuid), !clip.isTimeline else {
                     return .failure(.init(message: "Clip not found: \(idStr)"))
                 }
-                targetClip = clip
-                url = clip.url
-                if clip.state == .ready, clip.duration > 0 {
-                    startSec = clip.sourceStart
-                    durSec = clip.duration
+                guard clip.state == .ready else {
+                    return .failure(.init(message: "Clip is not ready."))
                 }
+                guard let source = resolveTranscriptionSource(for: clip) else {
+                    return .failure(.init(message: "Clip '\(clip.name)' has no audible audio track to transcribe."))
+                }
+                targetClip = clip
+                url = source.url
+                startSec = source.start
+                durSec = source.duration
+                timestampShift = source.timestampShift
             } else if let path = args["path"] as? String, !path.isEmpty {
                 url = URL(fileURLWithPath: path)
             } else {
@@ -1063,6 +1145,7 @@ extension CanvasView {
             let context = args["context"] as? String
             let autoDownload = args["auto_download"] as? Bool ?? false
             let wordTimestamps = args["word_timestamps"] as? Bool ?? true
+            let epoch = projectEpoch
             let progressTargets: [CanvasItem]
             if let targetClip {
                 progressTargets = [targetClip]
@@ -1082,19 +1165,26 @@ extension CanvasView {
                     context: context,
                     autoDownload: autoDownload,
                     wordTimestamps: wordTimestamps,
-                    onProgress: { p in
+                    onProgress: { [weak self] p in
                         Task { @MainActor in
+                            guard let self, self.projectEpoch == epoch else { return }
                             for c in progressTargets { c.transcriptionProgress = p }
                         }
                     }
                 )
+                guard !Task.isCancelled, projectEpoch == epoch,
+                      (targetClip == nil || item(with: targetClip!.id) != nil) else {
+                    finishTranscriptionProgress(on: progressTargets, succeeded: false)
+                    return .failure(.init(message: "Transcription cancelled."))
+                }
+                let segments = shiftTranscriptSegments(out.segments, by: timestampShift)
                 let before = snapshot()
-                applySubtitles(out.segments, to: targetClip, matchingURL: targetClip == nil ? url : nil)
+                applySubtitles(segments, to: targetClip, matchingURL: targetClip == nil ? url : nil)
                 if before != snapshot() {
                     recordUndo(before, name: "Transcribe")
                 }
                 finishTranscriptionProgress(on: progressTargets, succeeded: true)
-                let hasWordTimestamps = out.segments.contains { !($0.words?.isEmpty ?? true) }
+                let hasWordTimestamps = segments.contains { !($0.words?.isEmpty ?? true) }
                 return .success([
                     "engine": WhisperModelSpec.engine(for: out.model).rawValue,
                     "model": out.model,
@@ -1102,13 +1192,19 @@ extension CanvasView {
                     "text": out.text,
                     "subtitles_applied": true,
                     "has_word_timestamps": hasWordTimestamps,
-                    "segments": out.segments.map { mcpTranscriptSegment($0, includeWords: wordTimestamps) },
+                    "segments": segments.map { mcpTranscriptSegment($0, includeWords: wordTimestamps) },
                 ])
+            } catch is CancellationError {
+                finishTranscriptionProgress(on: progressTargets, succeeded: false)
+                return .failure(.init(message: "Transcription cancelled."))
             } catch let err as MCPError {
                 finishTranscriptionProgress(on: progressTargets, succeeded: false)
                 return .failure(err)
             } catch {
                 finishTranscriptionProgress(on: progressTargets, succeeded: false)
+                if Task.isCancelled {
+                    return .failure(.init(message: "Transcription cancelled."))
+                }
                 return .failure(.init(message: "Transcription failed: \(error.localizedDescription)"))
             }
 
@@ -1519,6 +1615,7 @@ extension CanvasView {
             let tlStart = Double((clip.frame.minX - x0) / sw)
             let tlEnd = tlStart + clip.duration
             let hasAudibleAudio = clip.audio != nil
+                && clip.audioGainDB > SubtitleResolver.muteThresholdDB
                 && (clip.audibleRange.map { $0.upperBound - $0.lowerBound > 1e-4 } ?? false)
             return TimelineValidator.ClipSnapshot(
                 id: clip.id,
@@ -1531,7 +1628,8 @@ extension CanvasView {
                 sourceStart: clip.sourceStart,
                 duration: clip.duration,
                 hasAudibleAudio: hasAudibleAudio,
-                subtitles: clip.subtitles
+                subtitles: clip.subtitles,
+                audioURLPath: clip.audio?.url.standardizedFileURL.path
             )
         }
 
@@ -1918,6 +2016,8 @@ extension CanvasView {
             }
 
             return .success(result)
+        } catch is CancellationError {
+            return .failure(.init(message: "Audio analysis cancelled."))
         } catch let err as MCPError {
             return .failure(err)
         } catch {
@@ -2136,6 +2236,8 @@ extension CanvasView {
             }
 
             return .success(result)
+        } catch is CancellationError {
+            return .failure(.init(message: "Scene detection cancelled."))
         } catch let err as MCPError {
             return .failure(err)
         } catch {
@@ -2247,7 +2349,7 @@ extension CanvasView {
             }
             let allAttached = attachedClips(to: block)
             let transcribed = allAttached
-                .filter { !$0.subtitles.isEmpty }
+                .filter { !$0.subtitles.isEmpty && $0.audioGainDB > SubtitleResolver.muteThresholdDB }
                 .sorted { a, b in
                     if a.frame.minX != b.frame.minX { return a.frame.minX < b.frame.minX }
                     return a.frame.minY < b.frame.minY
@@ -3391,6 +3493,53 @@ extension CanvasView {
             return .failure(.init(message: "Failed to parse FCPXML: \(error.localizedDescription)"))
         }
 
+        let epoch = projectEpoch
+        var missingFiles: [String] = []
+        var missingSeen: Set<String> = []
+        var mediaURLs: [URL] = []
+        var mediaURLSeen: Set<String> = []
+        var pendingLoad: [(item: CanvasItem, clip: FCPXMLClip)] = []
+
+        for clip in project.clips {
+            let path = clip.url.path
+            guard FileManager.default.fileExists(atPath: path) else {
+                if missingSeen.insert(path).inserted { missingFiles.append(path) }
+                continue
+            }
+            if mediaURLSeen.insert(clip.url.standardizedFileURL.path).inserted {
+                mediaURLs.append(clip.url)
+            }
+            let item = clip.isAudioOnly
+                ? CanvasItem(audioFileAt: clip.url, origin: .zero)
+                : CanvasItem(url: clip.url, origin: .zero)
+            item.trackLayer = clip.lane
+            pendingLoad.append((item, clip))
+        }
+
+        if !mediaURLs.isEmpty {
+            MediaCache.shared.invalidateInMemoryKeys(for: mediaURLs)
+            WaveformCache.shared.invalidate(urls: mediaURLs)
+        }
+
+        // Load metadata before mutating the canvas or recording Undo so cancellation/epoch changes stay clean.
+        var aborted = false
+        for entry in pendingLoad {
+            if Task.isCancelled || projectEpoch != epoch {
+                aborted = true
+                break
+            }
+            await entry.item.load(skipPoster: true)
+        }
+
+        guard !aborted, !Task.isCancelled, projectEpoch == epoch else {
+            var avGarbage: [AnyObject] = []
+            for entry in pendingLoad {
+                avGarbage.append(contentsOf: entry.item.prepareForTeardown())
+            }
+            releaseAVHandlesOffMain(avGarbage)
+            return .failure(.init(message: "Operation cancelled."))
+        }
+
         if applyFrameRate, let rate = project.frameRate {
             ProjectSettings.shared.frameRate = rate
         }
@@ -3407,9 +3556,8 @@ extension CanvasView {
             }
         }
 
+        let before = snapshot()
         let size = CanvasItem.timelineSize
-        recordUndo(snapshot(), name: "Import FCPXML")
-
         let blockOrigin: CGPoint
         if anchor == nil, let baseX = lowestTimelineX, let bottomY = existingBottomY {
             blockOrigin = Timeline.snap(CGPoint(x: baseX, y: bottomY + Timeline.defaultClipHeight))
@@ -3425,42 +3573,29 @@ extension CanvasView {
 
         let x0 = block.frame.maxX
         var created: [CanvasItem] = []
-        var missingFiles: [String] = []
-        var missingSeen: Set<String> = []
         var newIDs: Set<UUID> = [block.id]
+        let minDur = 1.0 / ProjectSettings.shared.frameRate.fps
 
-        var pendingLoad: [(item: CanvasItem, clip: FCPXMLClip, clipX: CGFloat)] = []
-        for clip in project.clips {
-            let path = clip.url.path
-            guard FileManager.default.fileExists(atPath: path) else {
-                if missingSeen.insert(path).inserted { missingFiles.append(path) }
-                continue
-            }
-
-            let clipX = x0 + Timeline.width(forSeconds: clip.offset)
-            let origin = CGPoint(x: clipX, y: block.timelineBaseY)
-            let item = clip.isAudioOnly
-                ? CanvasItem(audioFileAt: clip.url, origin: origin)
-                : CanvasItem(url: clip.url, origin: origin)
-            item.trackLayer = clip.lane
-            registry[item.id] = item
-            items.append(item)
-            created.append(item)
-            newIDs.insert(item.id)
-            noAnimation { worldLayer.addSublayer(item.layer) }
-            pendingLoad.append((item, clip, clipX))
-        }
-
-        // Load metadata only (without synchronously decoding 70+ posters —
-        // visible filmstrip frames will load automatically via updateFilmstrips()).
         for entry in pendingLoad {
-            await entry.item.load(skipPoster: true)
+            let clipX = x0 + Timeline.width(forSeconds: entry.clip.offset)
+            entry.item.frame.origin = CGPoint(x: clipX, y: block.timelineBaseY)
             if entry.item.state == .ready {
-                let minDur = 1.0 / ProjectSettings.shared.frameRate.fps
                 let start = max(0, min(entry.clip.sourceStart, max(0, entry.item.fileDuration - minDur)))
                 let dur = max(minDur, min(entry.clip.duration, max(minDur, entry.item.fileDuration - start)))
-                entry.item.trim(sourceStart: start, duration: dur, minX: entry.clipX)
+                entry.item.trim(sourceStart: start, duration: dur, minX: clipX)
+                entry.item.audioGainDB = entry.clip.audioGainDB
+                if entry.clip.isMuted && entry.item.kind == .video {
+                    entry.item.audio = nil
+                    entry.item.frame.size.height = Timeline.defaultClipHeight
+                    entry.item.relayout()
+                }
+                entry.item.markers = entry.clip.markers.sorted { $0.time < $1.time }
             }
+            registry[entry.item.id] = entry.item
+            items.append(entry.item)
+            created.append(entry.item)
+            newIDs.insert(entry.item.id)
+            noAnimation { worldLayer.addSublayer(entry.item.layer) }
         }
 
         // Position all lanes flush using canonical laneYOrigin after final heights are known.
@@ -3479,29 +3614,52 @@ extension CanvasView {
             }
         }
 
-        // Ensure the imported timeline (including any upper tracks on lane > 0) never overlaps existing timelines.
+        // Auto-push below existing timelines when anchor is omitted, or when an explicit anchor
+        // actually collides with an existing timeline's corridor.
         if let bottomY = existingBottomY {
-            let minAllowedTopY = Timeline.snap(bottomY + Timeline.defaultClipHeight)
             let importedTopY = ([block.frame.minY] + placed.map(\.frame.minY)).min() ?? block.frame.minY
-            if anchor == nil || importedTopY < minAllowedTopY {
-                var deltaY = Timeline.snap(minAllowedTopY - importedTopY)
-                if importedTopY + deltaY < minAllowedTopY {
-                    deltaY += Timeline.secondWidth
-                }
-                if abs(deltaY) > 0.001 {
-                    noAnimation {
-                        block.frame.origin.y += deltaY
-                        block.timelineBaseY += deltaY
-                        block.trackEnvelopeTop += deltaY
-                        block.trackEnvelopeBottom += deltaY
-                        for clip in placed {
-                            clip.frame.origin.y += deltaY
+            let importedBottomY = ([block.frame.maxY] + placed.map(\.frame.maxY)).max() ?? block.frame.maxY
+            let importedMinX = ([block.frame.minX] + placed.map(\.frame.minX)).min() ?? block.frame.minX
+            let importedMaxX = ([block.frame.maxX] + placed.map(\.frame.maxX)).max() ?? block.frame.maxX
+            let importedRect = CGRect(
+                x: importedMinX,
+                y: importedTopY,
+                width: max(0, importedMaxX - importedMinX),
+                height: max(0, importedBottomY - importedTopY)
+            )
+            let collidesWithExisting = anchor != nil && existingTimelines.contains { tl in
+                let attached = attachedClips(to: tl)
+                let tlTop = ([tl.frame.minY, tl.timelineBaseY, tl.trackEnvelopeTop] + attached.map(\.frame.minY)).min() ?? tl.frame.minY
+                let tlBottom = ([tl.frame.maxY, tl.trackEnvelopeBottom, tl.timelineBaseY + Timeline.defaultClipHeight * 1.5] + attached.map(\.frame.maxY)).max() ?? tl.frame.maxY
+                let tlMinX = tl.frame.minX
+                let tlMaxX = max(tl.frame.maxX, attached.map(\.frame.maxX).max() ?? tl.frame.maxX)
+                let tlRect = CGRect(x: tlMinX, y: tlTop, width: max(0, tlMaxX - tlMinX), height: max(0, tlBottom - tlTop))
+                return importedRect.intersects(tlRect)
+            }
+
+            if anchor == nil || collidesWithExisting {
+                let minAllowedTopY = Timeline.snap(bottomY + Timeline.defaultClipHeight)
+                if importedTopY < minAllowedTopY {
+                    var deltaY = Timeline.snap(minAllowedTopY - importedTopY)
+                    if importedTopY + deltaY < minAllowedTopY {
+                        deltaY += Timeline.secondWidth
+                    }
+                    if abs(deltaY) > 0.001 {
+                        noAnimation {
+                            block.frame.origin.y += deltaY
+                            block.timelineBaseY += deltaY
+                            block.trackEnvelopeTop += deltaY
+                            block.trackEnvelopeBottom += deltaY
+                            for clip in placed {
+                                clip.frame.origin.y += deltaY
+                            }
                         }
                     }
                 }
             }
         }
 
+        recordUndo(before, name: "Import FCPXML")
         selection = newIDs
         noAnimation { updateOverlay() }
         updateFilmstrips()

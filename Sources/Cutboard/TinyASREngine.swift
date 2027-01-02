@@ -182,6 +182,28 @@ final class TinyASREngine: @unchecked Sendable {
         }
     }
 
+    private final class CancellationFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cancelled = false
+
+        var isCancelled: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return cancelled
+        }
+
+        func cancel() {
+            lock.lock()
+            cancelled = true
+            lock.unlock()
+        }
+    }
+
+    private struct PCMReaderInputs: @unchecked Sendable {
+        let asset: AVURLAsset
+        let audioTrack: AVAssetTrack
+    }
+
     /// Transcribes a media file (or its `[start, start+duration]` slice) using TinyASR.
     func transcribe(
         url: URL,
@@ -193,29 +215,38 @@ final class TinyASREngine: @unchecked Sendable {
         wordTimestamps: Bool,
         onProgress: (@Sendable (Double) -> Void)? = nil
     ) async throws -> TranscriptOutput {
+        try Task.checkCancellation()
         let packName = try Self.parsePackName(from: modelID)
         onProgress?(0.05)
         let (samples, clipStart) = try await Self.extractPCM16kMono(url: url, start: start, duration: duration)
+        try Task.checkCancellation()
         onProgress?(0.12)
 
-        return try await withCheckedThrowingContinuation { continuation in
-            queue.async {
-                do {
-                    let output = try self.runTranscriptionLocked(
-                        samples: samples,
-                        clipStart: clipStart,
-                        language: language,
-                        modelID: modelID,
-                        packName: packName,
-                        context: context,
-                        wordTimestamps: wordTimestamps,
-                        onProgress: onProgress
-                    )
-                    continuation.resume(returning: output)
-                } catch {
-                    continuation.resume(throwing: error)
+        let cancelFlag = CancellationFlag()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                queue.async {
+                    do {
+                        if cancelFlag.isCancelled { throw CancellationError() }
+                        let output = try self.runTranscriptionLocked(
+                            samples: samples,
+                            clipStart: clipStart,
+                            language: language,
+                            modelID: modelID,
+                            packName: packName,
+                            context: context,
+                            wordTimestamps: wordTimestamps,
+                            cancelFlag: cancelFlag,
+                            onProgress: onProgress
+                        )
+                        continuation.resume(returning: output)
+                    } catch {
+                        continuation.resume(throwing: error)
+                    }
                 }
             }
+        } onCancel: {
+            cancelFlag.cancel()
         }
     }
 
@@ -322,9 +353,12 @@ final class TinyASREngine: @unchecked Sendable {
         packName: String,
         context: String?,
         wordTimestamps: Bool,
+        cancelFlag: CancellationFlag,
         onProgress: (@Sendable (Double) -> Void)? = nil
     ) throws -> TranscriptOutput {
+        if cancelFlag.isCancelled { throw CancellationError() }
         let models = try ensureASRLoadedLocked(packName: packName)
+        if cancelFlag.isCancelled { throw CancellationError() }
 
         let langCount = tinyasr_lang_count(models)
         var packLanguages: [String] = []
@@ -341,6 +375,7 @@ final class TinyASREngine: @unchecked Sendable {
             modelID: modelID,
             samples: samples
         )
+        if cancelFlag.isCancelled { throw CancellationError() }
 
         guard !samples.isEmpty else {
             onProgress?(0.99)
@@ -376,10 +411,15 @@ final class TinyASREngine: @unchecked Sendable {
 
         let chunkSize = 16_000 // 1 second at 16 kHz for smooth progress updates
         var maxReported = 0.12
+        var aborted = false
         samples.withUnsafeBufferPointer { buf in
             guard let base = buf.baseAddress else { return }
             var offset = 0
             while offset < buf.count {
+                if cancelFlag.isCancelled {
+                    aborted = true
+                    return
+                }
                 let count = min(chunkSize, buf.count - offset)
                 tinyasr_file_push(session, base.advanced(by: offset), count)
                 drainSession()
@@ -394,8 +434,14 @@ final class TinyASREngine: @unchecked Sendable {
                 offset += count
             }
         }
+        if aborted || cancelFlag.isCancelled {
+            throw CancellationError()
+        }
         tinyasr_file_finish(session)
         drainSession()
+        if cancelFlag.isCancelled {
+            throw CancellationError()
+        }
         onProgress?(0.99)
 
         let segments = Self.buildSegments(
@@ -531,88 +577,120 @@ final class TinyASREngine: @unchecked Sendable {
         start: Double?,
         duration: Double?
     ) async throws -> (samples: [Float], clipStart: Double) {
+        try Task.checkCancellation()
         let clipStart = max(0, start ?? 0)
         if let duration, duration <= 0 {
             return ([], clipStart)
         }
 
-        return try await Task.detached(priority: .userInitiated) {
-            let asset = AVURLAsset(url: url)
-            let tracks = try await asset.loadTracks(withMediaType: .audio)
-            guard let track = tracks.first else {
-                throw MCPError(message: "No audio track found in '\(url.lastPathComponent)'.")
-            }
+        let asset = AVURLAsset(url: url)
+        let tracks = try await asset.loadTracks(withMediaType: .audio)
+        try Task.checkCancellation()
+        guard let track = tracks.first else {
+            throw MCPError(message: "No audio track found in '\(url.lastPathComponent)'.")
+        }
 
-            let reader = try AVAssetReader(asset: asset)
-            if start != nil || duration != nil {
-                let startCM = CMTime(seconds: clipStart, preferredTimescale: 600)
-                let durCM: CMTime
-                if let duration, duration > 0 {
-                    durCM = CMTime(seconds: duration, preferredTimescale: 600)
-                } else {
-                    let totalDur = try await asset.load(.duration)
-                    let rem = CMTimeSubtract(totalDur, startCM)
-                    if CMTimeCompare(rem, .zero) <= 0 {
-                        return ([], clipStart)
+        let timeRange: CMTimeRange?
+        if start != nil || duration != nil {
+            let startCM = CMTime(seconds: clipStart, preferredTimescale: 600)
+            let durCM: CMTime
+            if let duration, duration > 0 {
+                durCM = CMTime(seconds: duration, preferredTimescale: 600)
+            } else {
+                let totalDur = try await asset.load(.duration)
+                try Task.checkCancellation()
+                let rem = CMTimeSubtract(totalDur, startCM)
+                if CMTimeCompare(rem, .zero) <= 0 {
+                    return ([], clipStart)
+                }
+                durCM = rem
+            }
+            timeRange = CMTimeRange(start: startCM, duration: durCM)
+        } else {
+            timeRange = nil
+        }
+
+        let inputs = PCMReaderInputs(asset: asset, audioTrack: track)
+        let cancelFlag = CancellationFlag()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    do {
+                        if cancelFlag.isCancelled { throw CancellationError() }
+                        let reader = try AVAssetReader(asset: inputs.asset)
+                        if let timeRange {
+                            reader.timeRange = timeRange
+                        }
+
+                        let outputSettings: [String: Any] = [
+                            AVFormatIDKey: kAudioFormatLinearPCM,
+                            AVSampleRateKey: 16_000,
+                            AVNumberOfChannelsKey: 1,
+                            AVLinearPCMBitDepthKey: 32,
+                            AVLinearPCMIsFloatKey: true,
+                            AVLinearPCMIsBigEndianKey: false,
+                            AVLinearPCMIsNonInterleaved: false,
+                        ]
+                        let output = AVAssetReaderAudioMixOutput(audioTracks: [inputs.audioTrack], audioSettings: outputSettings)
+                        output.alwaysCopiesSampleData = false
+                        guard reader.canAdd(output) else {
+                            throw MCPError(message: "Failed to configure 16 kHz PCM audio reader for '\(url.lastPathComponent)'.")
+                        }
+                        reader.add(output)
+
+                        guard reader.startReading() else {
+                            let reason = reader.error?.localizedDescription ?? "unknown error"
+                            throw MCPError(message: "Failed to start audio reader for '\(url.lastPathComponent)': \(reason)")
+                        }
+
+                        var samples: [Float] = []
+                        samples.reserveCapacity(16_000 * 30)
+
+                        while let sampleBuffer = output.copyNextSampleBuffer() {
+                            if cancelFlag.isCancelled {
+                                reader.cancelReading()
+                                throw CancellationError()
+                            }
+                            guard let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { continue }
+                            let totalBytes = CMBlockBufferGetDataLength(blockBuffer)
+                            let count = totalBytes / MemoryLayout<Float>.size
+                            guard count > 0 else { continue }
+                            let copyBytes = count * MemoryLayout<Float>.size
+                            let startIndex = samples.count
+                            samples.append(contentsOf: repeatElement(0, count: count))
+                            let status = samples.withUnsafeMutableBytes { raw -> OSStatus in
+                                guard let base = raw.baseAddress else { return kCMBlockBufferBadPointerParameterErr }
+                                return CMBlockBufferCopyDataBytes(
+                                    blockBuffer,
+                                    atOffset: 0,
+                                    dataLength: copyBytes,
+                                    destination: base.advanced(by: startIndex * MemoryLayout<Float>.size)
+                                )
+                            }
+                            if status != kCMBlockBufferNoErr {
+                                samples.removeLast(count)
+                            }
+                        }
+
+                        if cancelFlag.isCancelled {
+                            reader.cancelReading()
+                            throw CancellationError()
+                        }
+
+                        if reader.status == .failed {
+                            let reason = reader.error?.localizedDescription ?? "unknown error"
+                            throw MCPError(message: "Audio extraction failed: \(reason)")
+                        }
+
+                        continuation.resume(returning: (samples, clipStart))
+                    } catch {
+                        continuation.resume(throwing: error)
                     }
-                    durCM = rem
-                }
-                reader.timeRange = CMTimeRange(start: startCM, duration: durCM)
-            }
-
-            let outputSettings: [String: Any] = [
-                AVFormatIDKey: kAudioFormatLinearPCM,
-                AVSampleRateKey: 16_000,
-                AVNumberOfChannelsKey: 1,
-                AVLinearPCMBitDepthKey: 32,
-                AVLinearPCMIsFloatKey: true,
-                AVLinearPCMIsBigEndianKey: false,
-                AVLinearPCMIsNonInterleaved: false,
-            ]
-            let output = AVAssetReaderAudioMixOutput(audioTracks: [track], audioSettings: outputSettings)
-            output.alwaysCopiesSampleData = false
-            guard reader.canAdd(output) else {
-                throw MCPError(message: "Failed to configure 16 kHz PCM audio reader for '\(url.lastPathComponent)'.")
-            }
-            reader.add(output)
-
-            guard reader.startReading() else {
-                let reason = reader.error?.localizedDescription ?? "unknown error"
-                throw MCPError(message: "Failed to start audio reader for '\(url.lastPathComponent)': \(reason)")
-            }
-
-            var samples: [Float] = []
-            samples.reserveCapacity(16_000 * 30)
-
-            while let sampleBuffer = output.copyNextSampleBuffer() {
-                guard let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { continue }
-                let totalBytes = CMBlockBufferGetDataLength(blockBuffer)
-                let count = totalBytes / MemoryLayout<Float>.size
-                guard count > 0 else { continue }
-                let copyBytes = count * MemoryLayout<Float>.size
-                let startIndex = samples.count
-                samples.append(contentsOf: repeatElement(0, count: count))
-                let status = samples.withUnsafeMutableBytes { raw -> OSStatus in
-                    guard let base = raw.baseAddress else { return kCMBlockBufferBadPointerParameterErr }
-                    return CMBlockBufferCopyDataBytes(
-                        blockBuffer,
-                        atOffset: 0,
-                        dataLength: copyBytes,
-                        destination: base.advanced(by: startIndex * MemoryLayout<Float>.size)
-                    )
-                }
-                if status != kCMBlockBufferNoErr {
-                    samples.removeLast(count)
                 }
             }
-
-            if reader.status == .failed {
-                let reason = reader.error?.localizedDescription ?? "unknown error"
-                throw MCPError(message: "Audio extraction failed: \(reason)")
-            }
-
-            return (samples, clipStart)
-        }.value
+        } onCancel: {
+            cancelFlag.cancel()
+        }
     }
 
     // MARK: - Download & Decompression Helpers

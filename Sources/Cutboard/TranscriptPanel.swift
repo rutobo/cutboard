@@ -211,6 +211,11 @@ final class TranscriptPanel: NSPanel, NSTableViewDataSource, NSTableViewDelegate
         isUpdatingProgrammatically = true
         defer { isUpdatingProgrammatically = false }
 
+        let previouslySelectedRow = tableView.selectedRow
+        let previouslySelectedID = (previouslySelectedRow >= 0 && previouslySelectedRow < filteredEntries.count)
+            ? filteredEntries[previouslySelectedRow].id
+            : nil
+
         let allEntries = timelines.first(where: { $0.id == selectedTimelineID })?.entries ?? []
         let query = searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -225,6 +230,10 @@ final class TranscriptPanel: NSPanel, NSTableViewDataSource, NSTableViewDelegate
         }
 
         tableView.reloadData()
+        if let prevID = previouslySelectedID,
+           let newRow = filteredEntries.firstIndex(where: { $0.id == prevID }) {
+            tableView.selectRowIndexes(IndexSet(integer: newRow), byExtendingSelection: false)
+        }
         copyButton.isEnabled = !filteredEntries.isEmpty
 
         if filteredEntries.isEmpty {

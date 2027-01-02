@@ -74,6 +74,8 @@ final class FullscreenPreviewWindow: NSWindow {
         switch event.keyCode {
         case 53: // Esc
             onRequestExit?()
+        case 13 where flags.contains(.command): // Cmd+W
+            if !event.isARepeat { onRequestExit?() }
         case 3 where flags.intersection([.command, .control, .option]).isEmpty: // F
             if !event.isARepeat { onRequestExit?() }
         case 3 where flags.contains(.command) && flags.contains(.shift): // Shift+Cmd+F

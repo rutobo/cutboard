@@ -315,7 +315,7 @@ final class MiniPlayer {
     }
 
     /// Display a frame inside an already-built composition (without replacing it in `AVPlayer`).
-    func scrubSequence(_ playerItem: AVPlayerItem, to time: Double, total: Double, aspect: CGFloat, bounds: CGRect) {
+    func scrubSequence(_ playerItem: AVPlayerItem, name: String, to time: Double, total: Double, aspect: CGFloat, bounds: CGRect) {
         let reusing = (player.currentItem === playerItem)
         itemID = nil
         duration = total
@@ -325,9 +325,13 @@ final class MiniPlayer {
         self.aspect = aspect
         currentAspect = aspect
         currentDuration = total
+        currentName = name
         isActive = true
         lastBounds = bounds
         if !reusing {
+            isSeeking = false
+            pendingSeek = nil
+            lastRequestedTime = -1
             playerItem.preferredForwardBufferDuration = 2
             observeStatus(of: playerItem)
             player.replaceCurrentItem(with: playerItem)
@@ -346,6 +350,8 @@ final class MiniPlayer {
             lastDisplayedTime = target
             updateProgress(target)
             seek(to: CMTime(seconds: target, preferredTimescale: 60000))
+        } else {
+            updateProgress(target)
         }
     }
 
@@ -552,12 +558,17 @@ final class MiniPlayer {
         if let oldItem {
             let box = UncheckedPlayerItemBox(oldItem)
             DispatchQueue.global(qos: .utility).async {
-                box.item.asset.cancelLoading()
+                // Only cancel disposable sequence compositions; never cancel a shared CanvasItem AVURLAsset,
+                // as cancelLoading() permanently fails subsequent loadTracks calls with -11878.
+                if box.item.asset is AVComposition {
+                    box.item.asset.cancelLoading()
+                }
                 _ = box.item
             }
         }
 
         setSubtitle(nil)
+        onTime?(0, 0)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         let text = timeText(0)

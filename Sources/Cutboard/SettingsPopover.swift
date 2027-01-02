@@ -229,11 +229,21 @@ final class SettingsViewController: NSViewController {
 final class SettingsAccessory: NSTitlebarAccessoryViewController {
     private let popover = NSPopover()
     private let button: NSButton
+    private let trimButton: NSButton
 
     override init(nibName: NSNib.Name?, bundle: Bundle?) {
         let image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: "Settings")!
         button = NSButton(image: image, target: nil, action: nil)
+        trimButton = NSButton(
+            image: Self.makeTrimEditIcon(active: false),
+            target: nil,
+            action: #selector(CanvasView.toggleTrimEditMode(_:))
+        )
         super.init(nibName: nibName, bundle: bundle)
+
+        trimButton.isBordered = false
+        trimButton.imagePosition = .imageOnly
+        trimButton.toolTip = "Trim Edit Mode (W)"
 
         button.isBordered = false
         button.imagePosition = .imageOnly
@@ -260,12 +270,14 @@ final class SettingsAccessory: NSTitlebarAccessoryViewController {
         previewButton.imagePosition = .imageOnly
         previewButton.symbolConfiguration = .init(pointSize: 14, weight: .regular)
         previewButton.contentTintColor = .secondaryLabelColor
-        previewButton.toolTip = "Floating Preview (P)"
+        previewButton.toolTip = "Floating Preview (P / ⇧⌘P)"
 
-        let container = NSView(frame: NSRect(x: 0, y: 0, width: 96, height: 28))
-        transcriptButton.frame = NSRect(x: 6, y: 2, width: 24, height: 24)
-        previewButton.frame = NSRect(x: 34, y: 2, width: 24, height: 24)
-        button.frame = NSRect(x: 62, y: 2, width: 24, height: 24)
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 124, height: 28))
+        trimButton.frame = NSRect(x: 6, y: 2, width: 24, height: 24)
+        transcriptButton.frame = NSRect(x: 34, y: 2, width: 24, height: 24)
+        previewButton.frame = NSRect(x: 62, y: 2, width: 24, height: 24)
+        button.frame = NSRect(x: 90, y: 2, width: 24, height: 24)
+        container.addSubview(trimButton)
         container.addSubview(transcriptButton)
         container.addSubview(previewButton)
         container.addSubview(button)
@@ -274,6 +286,77 @@ final class SettingsAccessory: NSTitlebarAccessoryViewController {
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func setTrimEditModeActive(_ active: Bool) {
+        trimButton.image = Self.makeTrimEditIcon(active: active)
+    }
+
+    private static func makeTrimEditIcon(active: Bool) -> NSImage {
+        let size = NSSize(width: 22, height: 18)
+        let image = NSImage(size: size, flipped: false) { _ in
+            let primaryColor = active
+                ? NSColor(calibratedRed: 1.0, green: 0.25, blue: 0.20, alpha: 1.0)
+                : NSColor.secondaryLabelColor
+            let sideBoxColor = active
+                ? primaryColor.withAlphaComponent(0.65)
+                : NSColor.secondaryLabelColor.withAlphaComponent(0.7)
+
+            // Side clip boxes
+            sideBoxColor.setStroke()
+            let leftBox = NSBezierPath(roundedRect: NSRect(x: 1.5, y: 3.5, width: 7.0, height: 11.0), xRadius: 1.2, yRadius: 1.2)
+            leftBox.lineWidth = 1.2
+            leftBox.stroke()
+
+            let rightBox = NSBezierPath(roundedRect: NSRect(x: 13.5, y: 3.5, width: 7.0, height: 11.0), xRadius: 1.2, yRadius: 1.2)
+            rightBox.lineWidth = 1.2
+            rightBox.stroke()
+
+            // Chevrons and center handle (with subtle red glow when active)
+            NSGraphicsContext.saveGraphicsState()
+            if active {
+                let glow = NSShadow()
+                glow.shadowColor = primaryColor.withAlphaComponent(0.6)
+                glow.shadowBlurRadius = 2.5
+                glow.shadowOffset = .zero
+                glow.set()
+            }
+            primaryColor.setStroke()
+
+            let leftChevron = NSBezierPath()
+            leftChevron.move(to: NSPoint(x: 6.2, y: 6.2))
+            leftChevron.line(to: NSPoint(x: 3.6, y: 9.0))
+            leftChevron.line(to: NSPoint(x: 6.2, y: 11.8))
+            leftChevron.lineWidth = 1.4
+            leftChevron.lineCapStyle = .round
+            leftChevron.lineJoinStyle = .round
+            leftChevron.stroke()
+
+            let rightChevron = NSBezierPath()
+            rightChevron.move(to: NSPoint(x: 15.8, y: 6.2))
+            rightChevron.line(to: NSPoint(x: 18.4, y: 9.0))
+            rightChevron.line(to: NSPoint(x: 15.8, y: 11.8))
+            rightChevron.lineWidth = 1.4
+            rightChevron.lineCapStyle = .round
+            rightChevron.lineJoinStyle = .round
+            rightChevron.stroke()
+
+            let centerHandle = NSBezierPath(roundedRect: NSRect(x: 8.5, y: 1.5, width: 5.0, height: 15.0), xRadius: 1.8, yRadius: 1.8)
+            centerHandle.lineWidth = 1.4
+            centerHandle.stroke()
+
+            let centerLine = NSBezierPath()
+            centerLine.move(to: NSPoint(x: 11.0, y: 4.8))
+            centerLine.line(to: NSPoint(x: 11.0, y: 13.2))
+            centerLine.lineWidth = 1.2
+            centerLine.lineCapStyle = .round
+            centerLine.stroke()
+            NSGraphicsContext.restoreGraphicsState()
+
+            return true
+        }
+        image.isTemplate = false
+        return image
+    }
 
     @objc func toggle(_ sender: Any?) {
         if popover.isShown {

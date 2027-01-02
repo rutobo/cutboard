@@ -57,6 +57,23 @@ enum SceneDetector {
         let shakySegments: [DefectSpan]
     }
 
+    private final class CancellationFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cancelled = false
+
+        var isCancelled: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return cancelled
+        }
+
+        func cancel() {
+            lock.lock()
+            cancelled = true
+            lock.unlock()
+        }
+    }
+
     private struct ReaderInputs: @unchecked Sendable {
         let asset: AVURLAsset
         let videoTrack: AVAssetTrack
@@ -132,23 +149,31 @@ enum SceneDetector {
         normalized.blurThreshold = min(max(options.blurThreshold, 1.0), 200.0)
         normalized.shakeThreshold = min(max(options.shakeThreshold, 0.05), 2.0)
 
+        try Task.checkCancellation()
         let inputs = ReaderInputs(asset: asset, videoTrack: videoTrack)
-        return try await withCheckedThrowingContinuation { continuation in
-            workQueue.async {
-                do {
-                    let result = try detectSync(
-                        inputs: inputs,
-                        targetW: targetW,
-                        targetH: targetH,
-                        clampedStart: clampedStart,
-                        span: span,
-                        options: normalized
-                    )
-                    continuation.resume(returning: result)
-                } catch {
-                    continuation.resume(throwing: error)
+        let cancelFlag = CancellationFlag()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                workQueue.async {
+                    do {
+                        if cancelFlag.isCancelled { throw CancellationError() }
+                        let result = try detectSync(
+                            inputs: inputs,
+                            targetW: targetW,
+                            targetH: targetH,
+                            clampedStart: clampedStart,
+                            span: span,
+                            options: normalized,
+                            cancelFlag: cancelFlag
+                        )
+                        continuation.resume(returning: result)
+                    } catch {
+                        continuation.resume(throwing: error)
+                    }
                 }
             }
+        } onCancel: {
+            cancelFlag.cancel()
         }
     }
 
@@ -160,7 +185,8 @@ enum SceneDetector {
         targetH: Int,
         clampedStart: Double,
         span: Double,
-        options: Options
+        options: Options,
+        cancelFlag: CancellationFlag
     ) throws -> Output {
         let reader: AVAssetReader
         do {
@@ -223,6 +249,10 @@ enum SceneDetector {
         ]
 
         while let sampleBuffer = output.copyNextSampleBuffer() {
+            if cancelFlag.isCancelled {
+                reader.cancelReading()
+                throw CancellationError()
+            }
             autoreleasepool {
                 let pts = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
                 guard pts.isFinite else { return }
@@ -370,6 +400,11 @@ enum SceneDetector {
                 swap(&curColProj, &prevColProj)
                 hasPrev = true
             }
+        }
+
+        if cancelFlag.isCancelled {
+            reader.cancelReading()
+            throw CancellationError()
         }
 
         if reader.status == .failed {

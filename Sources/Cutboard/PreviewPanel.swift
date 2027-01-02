@@ -168,6 +168,7 @@ private final class PreviewVideoView: NSView {
     override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
         let s = window?.backingScaleFactor ?? 2
+        playerLayer.contentsScale = s
         timeLabel.contentsScale = s
         subtitleLabel.contentsScale = s
         fullscreenIcon.contentsScale = s
